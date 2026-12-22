@@ -1,0 +1,10 @@
+[Unit]
+Description=boxjobs queue dispatcher
+
+[Service]
+ExecStart=/usr/local/bin/boxjobs _dispatch
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

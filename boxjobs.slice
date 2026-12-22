@@ -1,0 +1,7 @@
+[Unit]
+Description=All boxjobs jobs
+
+[Slice]
+# T3, SSH and the system win when the machine is busy.
+CPUWeight=50
+IOWeight=50

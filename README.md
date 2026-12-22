@@ -1,0 +1,74 @@
+# boxjobs
+
+Share one Linux server between coding agents. `boxjobs` queues heavy commands, starts small Linux machines and hands out port numbers, all from one pool of CPU and memory.
+
+It is the Linux counterpart of [macjobs](https://github.com/thoriqakbar0/macjobs). systemd runs the jobs and enforces their limits. [Incus](https://linuxcontainers.org/incus/) runs the machines.
+
+## Install
+
+You need Ubuntu 26.04 with systemd, root, more than 4 CPU cores and more than 12 GiB of memory. From a checkout on the server:
+
+```sh
+./install.sh
+```
+
+This installs Incus, creates a private network (`10.77.0.0/24`) and a 50 GiB storage pool, adds matching `ufw` rules and builds the `base` image with Node, pnpm, Docker and build tools. The image takes several minutes the first time. Run the script again to update.
+
+Jobs run as root with full access to the server. This shares resources between trusted agents. It is not a security boundary.
+
+## Jobs
+
+```sh
+id=$(boxjobs submit --cpu 8 --mem 8G --why "unit tests" -- pnpm test)
+boxjobs logs "$id"
+boxjobs wait "$id"
+boxjobs cancel "$id"
+```
+
+Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why. Jobs start strictly in order, so a large job is never starved by small ones.
+
+Jobs run in the folder you submit from, with your `PATH` and a minimal environment. Pass other variables with `env NAME=value`, and use `sh -c` for pipelines. Arguments are stored until the job ends, and output stays in `~/.local/state/boxjobs`, so keep secrets out of both.
+
+`wait` returns the command's exit code, 128 plus the signal number, 130 if cancelled, 127 for a missing command, 126 if it couldn't start or 125 if a reboot interrupted it.
+
+## Machines
+
+```sh
+boxjobs up my-app --cpu 4 --mem 8G --hours 8 --mount "$PWD" --why "API work"
+incus exec my-app --cwd "$PWD" -- pnpm dev
+boxjobs expose my-app 3000   # prints the port on this server
+boxjobs renew my-app         # restart the lease from now
+boxjobs down my-app          # stop, keep the files
+boxjobs rm my-app            # delete
+```
+
+Each machine has its own files, processes and address, so any port works inside it. A machine holds its CPU and memory until its lease ends. Then it stops and keeps its files. Machines are containers that share the server's kernel, not full virtual machines. They don't restart after a reboot. Run `boxjobs up` again.
+
+`expose` listens on `127.0.0.1` only.
+
+## Ports
+
+```sh
+PORT=$(boxjobs port)      # for this project folder
+boxjobs port api          # a second server in the same project
+boxjobs ports
+```
+
+A folder keeps its numbers until it is deleted. Ports come from 20000 to 29999.
+
+## Sharing
+
+`boxjobs status` lists who holds what, until when and why. The owner is the `T3CODE_THREAD_ID` of the agent that asked. Stopping another owner's work needs `--force`.
+
+The pool leaves 4 cores and 12 GiB for the system. Jobs wait when live free memory is short, even if the pool has room.
+
+## Verify
+
+On the server, with an idle queue:
+
+```sh
+python3 verify.py
+python3 verify_machines.py
+```
+
+The first covers the queue and takes about 20 seconds. The second creates and deletes machines named `vtest-a` and `vtest-b`.
