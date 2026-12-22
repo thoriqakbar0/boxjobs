@@ -87,3 +87,14 @@ python3 verify_disk.py
 ```
 
 The first covers the queue and takes about 20 seconds. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup.
+
+To run them without touching the live queue, use a separate machine on a server that already has boxjobs:
+
+```sh
+./testbed.sh up            # a machine with its own Incus, from the live pool: 4 CPU, 6G, 6 hours
+./testbed.sh install .     # copy this checkout into it and run its install.sh
+./testbed.sh verify        # all three, or name them: verify verify_machines verify_disk
+./testbed.sh rm            # delete the machine and its storage
+```
+
+This machine is privileged, so only run code in it that you would run as root on the server.
