@@ -1,0 +1,6 @@
+[Unit]
+Description=Delete boxjobs machines stopped for 3 days and keep disk limits working
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/boxjobs _sweep

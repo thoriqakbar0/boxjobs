@@ -38,13 +38,27 @@ boxjobs up my-app --cpu 4 --mem 8G --hours 8 --mount "$PWD" --why "API work"
 incus exec my-app --cwd "$PWD" -- pnpm dev
 boxjobs expose my-app 3000   # prints the port on this server
 boxjobs renew my-app         # restart the lease from now
-boxjobs down my-app          # stop, keep the files
+boxjobs down my-app          # stop, keep the files for 3 days
 boxjobs rm my-app            # delete
 ```
 
-Each machine has its own files, processes and address, so any port works inside it. A machine holds its CPU and memory until its lease ends. Then it stops and keeps its files. Machines are containers that share the server's kernel, not full virtual machines. They don't restart after a reboot. Run `boxjobs up` again.
+Each machine has its own files, processes and address, so any port works inside it. A machine holds its CPU and memory until its lease ends. Then it stops. Machines are containers that share the server's kernel, not full virtual machines. They don't restart after a reboot. Run `boxjobs up` again.
 
 `expose` listens on `127.0.0.1` only.
+
+### Disk
+
+```sh
+boxjobs disk                      # free space, and each machine's size and owner
+boxjobs up my-app --disk 30G      # a different limit from the default 20G
+boxjobs up my-app --keep          # never delete it for being stopped
+```
+
+A new machine can use up to 20G, which includes the 1.5G base image. Past its limit, writes fail with "Disk quota exceeded". Run `up` with `--disk` again to change the limit, even while the machine runs.
+
+A machine that has been stopped for 3 days is deleted with its files, unless it was started with `--keep`. Starting it again restarts the 3 days. Folders shared with `--mount` are never deleted. `up`, `down`, `status` and `disk` say what will happen to each machine and when.
+
+`boxjobs-sweep.timer` checks for old machines every minute. It also repairs btrfs disk accounting, because deleting a machine can switch the limits off.
 
 ## Ports
 
@@ -69,6 +83,7 @@ On the server, with an idle queue:
 ```sh
 python3 verify.py
 python3 verify_machines.py
+python3 verify_disk.py
 ```
 
-The first covers the queue and takes about 20 seconds. The second creates and deletes machines named `vtest-a` and `vtest-b`.
+The first covers the queue and takes about 20 seconds. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup.
