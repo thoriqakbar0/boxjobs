@@ -1,53 +1,83 @@
 # Contributing
 
-For a bug, give a small example, your Ubuntu version and the output of `boxjobs status`, without private data.
+Bug reports and pull requests are welcome. Report security problems in private through [GitHub](https://github.com/thoriqakbar0/boxjobs/security/advisories/new).
 
-For a change, run the verify scripts in the test machine and say what passed. Please report security problems in private through [GitHub](https://github.com/thoriqakbar0/boxjobs/security/advisories/new).
+## Report a bug
+
+Include a small example, your Ubuntu version, and the output of `boxjobs status`. Remove private data first.
 
 ## Test a change
 
-Use a separate machine on a server that already has boxjobs, so the live queue is never touched:
+Test in a separate machine, so that you never touch a queue in use. You need a server that already has boxjobs.
 
-```sh
-./testbed.sh up            # a machine with its own Incus, from the live pool: 4 CPU, 8G, 6 hours
-./testbed.sh install .     # copy this checkout into it and run its install.sh
-./testbed.sh verify        # all of them, or name them: verify verify_disk
-./testbed.sh rm            # delete the machine and its storage
-```
+> [!WARNING]
+> The test machine is privileged. Run only code in it that you would run as root on the server.
 
-This machine is privileged, so only run code in it that you would run as root on the server.
+1. Create the machine. It takes 4 CPU and 8G from the live pool for 6 hours.
 
-The scripts need an idle queue, so they run one after another:
+   ```sh
+   ./testbed.sh up
+   ```
 
-| Script | Checks | Good to know |
+2. Install your checkout in it.
+
+   ```sh
+   ./testbed.sh install .
+   ```
+
+3. Run every script, or name the ones that you want.
+
+   ```sh
+   ./testbed.sh verify
+   ./testbed.sh verify verify_order verify_disk
+   ```
+
+4. Delete the machine and its storage.
+
+   ```sh
+   ./testbed.sh rm
+   ```
+
+Say in the pull request which scripts passed.
+
+## Verify scripts
+
+Each script needs an idle queue, so run them one at a time.
+
+> [!CAUTION]
+> Never run `verify_trouble.py` on a server in use. It hides the saved jobs for a few seconds.
+
+| Script | What it checks | What it touches |
 | --- | --- | --- |
-| `verify.py` | the queue | takes about a minute and a half |
-| `verify_trouble.py` | full disk, damaged files, hung jobs | **never run it on a server in use:** it hides the saved jobs for a few seconds |
-| `verify_order.py` | which project goes first | replaces `/etc/boxjobs.json` while it runs |
-| `verify_machines.py` | machines, ports and owners | creates and deletes `vtest-a` and `vtest-b` |
-| `verify_disk.py` | disk limits and the 3-day cleanup | creates and deletes `dtest-*` machines |
-| `verify_switch.py` | switching between Python and Rust while work runs | needs both versions, and uses a machine named `vtest-switch` |
+| `verify.py` | the queue | jobs of its own |
+| `verify_trouble.py` | a full disk, damaged files, and hung jobs | the saved jobs |
+| `verify_order.py` | which project goes first | `/etc/boxjobs.json`, which it puts back |
+| `verify_machines.py` | machines, ports, and owners | machines named `vtest-a` and `vtest-b` |
+| `verify_disk.py` | disk limits and the 3-day cleanup | machines named `dtest-*` |
+| `verify_switch.py` | a switch between Python and Rust while work runs | a machine named `vtest-switch` |
 
-All but the last test the version in use, so run them once with each. `verify_switch.py` fails until the Rust version has caught up.
+`verify_switch.py` needs both versions. It fails until the Rust version catches up. The other scripts test the version in use, so run them once with each version.
 
 ## The Rust version
 
-Install Rust 1.89 or newer and [cargo-gc](https://github.com/leostera/cargo-gc), then:
+Use the Python version for now. It is the default.
+
+The Rust version uses the same saved files, but it is behind:
+
+- It has no project order, no `--hours` for jobs, and no 10-minute rule.
+- A full disk or a damaged job file can stop its queue until someone restarts it.
+- When memory runs out, T3 Code can be stopped before its machines.
+
+To build and try it, install Rust 1.89 or newer and [cargo-gc](https://github.com/leostera/cargo-gc). Then run:
 
 ```sh
 cargo gc build --release
 ./install.sh
-boxjobs-use rust           # switch, with work still running
-boxjobs-use python         # switch back
-boxjobs-use                # say which one runs
+boxjobs-use rust
 ```
 
-Queued and running jobs, machines and ports carry over. `boxjobs-use rust` warns about what the Rust version lacks. While it is in use, build it again before each `./install.sh`.
+Jobs, machines, and ports carry over. To switch back, run `boxjobs-use python`. To see which version runs, run `boxjobs-use`.
 
-If you change what boxjobs does, change both versions. After changing a command or option, run `python3 src/cli-cases.py` to update the Rust version's help and tests. `cargo gc test` checks how it reads the command line and saved files, and needs no server.
+While the Rust version is in use, build it again before each `./install.sh`.
 
-## What boxjobs keeps
-
-Everything is in `~/.local/state/boxjobs`. For each finished job that includes its peak memory (with and without cached files), its CPU time, how long memory and disk stalled the server while it ran, and a hash that identifies the command and project.
-
-`boxjobs-sweep.timer` checks for old machines every minute. It also repairs btrfs disk accounting, because deleting a machine can switch the limits off.
+If you change what boxjobs does, change both versions. If you change a command or option, also run `python3 src/cli-cases.py`. It updates the help and tests of the Rust version. `cargo gc test` checks how that version reads the command line and the saved files. It doesn't need a server.
