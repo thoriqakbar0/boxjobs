@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import subprocess as sp
 import time
 from pathlib import Path
@@ -166,14 +167,26 @@ assert j["key"] == job(two)["key"] != job(e)["key"] and "argv" not in j, j
 ok("finished jobs keep what they used, under a key for the command")
 
 work = "x = bytearray(700 << 20)\nimport time\ntime.sleep(2)  # " + str(time.time())
-sizes = []
-for _ in range(2):
-    first = job(cli("list").splitlines()[-1].split()[0])["id"]
-    cli("run", "--", "python3", "-c", work)
-    sizes.append(job(first + 1))
-new, known = sizes
-assert (new["expect"], new["mem"]) == (4 << 30, 8 << 30), new
-assert 700 << 20 <= new["needed"] < 800 << 20, new
+hold = submit(pool, "sleep", "60")
+new = sp.Popen(["boxjobs", "run", "--", "python3", "-c", work], **pipes)
+new.stderr.readline()
+new.terminate()
+new.wait(10)
+unseen = job(int(hold) + 1)
+assert unseen["mem"] == 6 << 30 and "expect" not in unseen, unseen
+cli("cancel", hold)
+cli("wait", hold, code=130)
+
+i = submit(1, "python3", "-c", work, mem="1G")
+expect(i, "running")
+time.sleep(1.5)
+sp.run(["systemctl", "restart", "boxjobs"], check=True)
+cli("wait", i)
+assert 700 << 20 <= job(i)["needed"] < 800 << 20, job(i)
+ok("what a job needed is still known after the dispatcher restarts")
+
+cli("run", "--", "python3", "-c", work)
+known = job(int(i) + 1)
 assert (known["expect"], known["mem"]) == (1 << 30, 3 << 30), known
 ok("run learns a size from the first run, with room to grow before it is killed")
 
@@ -196,6 +209,27 @@ i = submit(1, "sh", "-c", cache, mem="1G")
 cli("wait", i)
 assert job(i)["peak"] > 500 << 20 and job(i)["needed"] < 200 << 20, job(i)
 ok("cached files don't count as needed")
+
+greedy = "x = b'1' * (600 << 20)  # " + str(time.time())
+i = submit(1, "python3", "-c", greedy, mem="200M")
+cli("wait", i, code=137)
+cli("run", "--", "python3", "-c", greedy)
+assert job(int(i) + 1)["mem"] > 2 << 30, job(int(i) + 1)
+ok("a command killed for memory gets more the next time")
+
+
+def free():
+    return float(re.search(r"CPU ([\d.]+)G", cli("status"))[1])
+
+
+before = free()
+i = submit(1, "sh", "-c", "head -c 600M /dev/zero > /dev/shm/verify-left", mem="1G")
+cli("wait", i)
+time.sleep(1)
+after = free()
+Path("/dev/shm/verify-left").unlink()
+assert 0.4 < before - after < 0.8, (before, after)
+ok("files that ended jobs left in memory don't count as free")
 
 left = sp.check_output(["systemctl", "list-units", "--all", "--plain", "--no-legend", "boxjob-*"])
 assert not left.strip(), left

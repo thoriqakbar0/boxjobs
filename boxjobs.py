@@ -38,12 +38,10 @@ DISKS = {
     "machines": "/var/lib/incus/storage-pools/default",
 }
 SELF = "/usr/local/bin/boxjobs"
-# What `run` books for a command it hasn't seen finish. It may use twice that.
-UNKNOWN = 4 * G
+# The limit `run` gives a command it hasn't seen finish.
+UNKNOWN = 6 * G
 # Memory kept free on top of what running jobs are expected to need, in case they grow.
 FLOOR = 2 * G
-# The most each running job has needed so far, by job ID. Only the dispatcher fills this in.
-needed = {}
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
 
@@ -102,8 +100,9 @@ def measure(j, s):
     # systemd says "[not set]" for a job too short to measure.
     if s["MemoryPeak"].isdigit():
         j["peak"] = int(s["MemoryPeak"])
-    # Zero for a job that ended before the first look, which is as good as small.
-    j["needed"] = needed.pop(j["id"], 0)
+    if s["Result"] == "oom-kill" and "needed" in j:
+        # It wanted more than it got, so the next run must get more.
+        j["needed"] = max(j["needed"], j["mem"])
     if s["CPUUsageNSec"].isdigit():
         j["cpu_seconds"] = int(s["CPUUsageNSec"]) / 1e9
     before = j.pop("stalled", None)
@@ -145,9 +144,7 @@ def using(j):
     with contextlib.suppress(OSError):
         stat = (group / "memory.stat").read_text()
         cached = sum(int(n) for n in re.findall(r"^(?:in)?active_file (\d+)", stat, re.M))
-        now = max(0, int((group / "memory.current").read_text()) - cached)
-        needed[j["id"]] = max(now, needed.get(j["id"], 0))
-        return now
+        return max(0, int((group / "memory.current").read_text()) - cached)
     return 0
 
 
@@ -167,23 +164,39 @@ def booked(j):
     return j.get("expect", j["mem"])
 
 
-def available():
+def watch(j):
+    """Save the most a job has needed, so a restarted dispatcher still knows."""
+    # Jobs started by an older version were not watched from the start.
+    if "needed" not in j:
+        return
+    now = using(j)
+    if now > j["needed"] + G // 16:
+        j["needed"] = now
+        save(j)
+
+
+def available(held):
     """Memory jobs could use if none were running."""
     info = Path("/proc/meminfo").read_text()
     free = int(re.search(r"MemAvailable:\s+(\d+)", info)[1]) * 1024
     groups = Path("/sys/fs/cgroup")
     used = 0
-    for group in [groups / SLICE, *groups.glob("lxc.payload.*")]:
-        with contextlib.suppress(FileNotFoundError):
+    # Shared memory counts only for jobs that run. Files that ended jobs left in /tmp stay in
+    # the slice's own total, and that memory is not coming back.
+    units = [groups / SLICE / unit(j) for j in held]
+    parts = [(groups / SLICE, "anon"), *((u, "shmem") for u in units)]
+    parts += [(g, "anon|shmem") for g in groups.glob("lxc.payload.*")]
+    for group, kinds in parts:
+        with contextlib.suppress(OSError):
             stat = (group / "memory.stat").read_text()
-            used += sum(int(n) for n in re.findall(r"^(?:anon|shmem) (\d+)", stat, re.M))
+            used += sum(int(n) for n in re.findall(rf"^(?:{kinds}) (\d+)", stat, re.M))
     return free + used - FLOOR
 
 
 def remaining(rows):
     held = [j for j in rows if j["state"] in HELD]
     taken = {c for j in held for c in j["cores"]}
-    mem = min(RAM, available()) - sum(booked(j) for j in held)
+    mem = min(RAM, available(held)) - sum(booked(j) for j in held)
     return [c for c in CORES if c not in taken], mem
 
 
@@ -204,6 +217,8 @@ def reason(rows, j):
 
 def start(j, cores):
     j.update(state="starting", cores=cores, started=time.time(), stalled=stalled())
+    if "machine" not in j:
+        j["needed"] = 0
     save(j)
     # If the server itself runs out of memory, a job goes before T3, SSH or a machine.
     stop = ["--property=TimeoutStopSec=2", "--property=OOMScoreAdjust=500"]
@@ -254,8 +269,7 @@ def start(j, cores):
 
 
 def maintain(j):
-    if "machine" not in j:
-        using(j)
+    watch(j)
     s = show(j)
     gone = s["LoadState"] == "not-found"
     if j["state"] == "cancelling":
@@ -692,8 +706,7 @@ def enqueue(a, rows, p):
     key = same_work(argv)
     expect = learned([r for r in rows if "code" in r], key)
     if a.mem is None:
-        expect = min(expect or UNKNOWN, RAM)
-        a.mem = min(max(2 * expect, expect + 2 * G), RAM)
+        a.mem = min(max(2 * expect, expect + 2 * G) if expect else UNKNOWN, RAM)
     size = {"expect": min(expect, a.mem)} if expect else {}
     return add(a, rows, p, argv, Path(argv[0]).name, {"key": key, **size})
 

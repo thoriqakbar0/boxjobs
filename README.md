@@ -24,7 +24,7 @@ boxjobs run -- pnpm test
 
 `run` waits for its turn, shows the output as it appears and returns the command's exit code. If it has to wait, it says why. At the end it says what the job used, so you can check the guess. Interrupting it cancels the job. These messages go to stderr.
 
-You don't have to give a size. `run` sets aside what the same command needed in its last five good runs in that project, in any worktree, plus 30%. A new command gets 4G. The job may use at least twice that before it is killed, so a wrong guess rarely matters. Every job gets 4 CPU. Set your own with `--cpu`, `--mem` (the limit it is killed at) and `--why` (shown to other agents).
+You don't have to give a size. `run` sets aside what the same command needed in its last five good runs in that project, in any worktree, plus 30%, and kills it only at twice that or more. A command it hasn't seen finish gets 6G. If that is too little, the job is killed once and the next run gets more. Every job gets 4 CPU. Set your own with `--cpu`, `--mem` (the limit it is killed at) and `--why` (shown to other agents).
 
 To queue a command and come back later:
 
