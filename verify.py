@@ -99,6 +99,31 @@ cli("submit", "--cpu", str(pool + 1), "--", "true", code=2)
 cli("submit", "--mem", "900G", "--", "true", code=2)
 ok("requests larger than the pool are refused")
 
+total, unused = re.search(r"^Pool \d+ CPU (\d+)G \| free \d+ CPU ([\d.]+)G", cli("status")).groups()
+if float(unused) < int(total):
+    large = submit(1, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
+    cli("wait", submit(1, "true"))
+    assert job(large)["state"] == "queued", job(large)
+    line = f"Next: job {large} needs {total}G, but only "
+    assert line in cli("status"), cli("status")
+    cli("cancel", large)
+    ok("a job that needs more than the server can free lets others pass")
+else:
+    print("SKIP the whole pool is free, so no job is too large for it", flush=True)
+
+# The child needs a second to shut down, so the restart comes before the job is finished.
+slow = "(trap 'sleep 1; exit 0' TERM; while :; do sleep 0.1; done) & sleep 1; exit 6"
+i = submit(1, "sh", "-c", slow)
+show = ["systemctl", "show", f"boxjob-{i}", "--property=ActiveState", "--value"]
+for _ in range(300):
+    if sp.check_output(show, text=True).strip() == "deactivating":
+        break
+    time.sleep(0.02)
+else:
+    raise AssertionError("never saw the job being cleaned up")
+sp.run(["systemctl", "restart", "boxjobs"], check=True)
+cli("wait", i, code=6)
+ok("a job keeps its result when the dispatcher restarts while finishing it")
 r = sp.run(
     ["boxjobs", "run", "--mem", "300M", "--", "sh", "-c", "echo ID; echo bad >&2; exit 9"],
     capture_output=True,

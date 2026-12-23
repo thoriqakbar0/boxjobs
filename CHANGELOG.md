@@ -17,3 +17,9 @@
 - If the server runs out of memory, jobs are stopped before T3 and SSH.
 - New jobs now wait while the server is stuck on memory or disk, for up to 10 minutes each. `boxjobs status` and `run` say so.
 - Added `--kind browser`, which lets three browser jobs run at once.
+- Fixed a finished job being reported as lost when boxjobs restarted at that moment.
+- Fixed `up` and `renew` promising time on a machine that was already stopping. `up` now waits and starts it again.
+- Fixed `rm` deleting a machine, or its port, that was started again meanwhile.
+- A machine's lease now starts when the machine does, not while it waits for room.
+- A machine that gets no network address within 3 minutes now fails instead of holding its CPU and memory.
+- A job that needs more memory than the server can free now lets others pass, and `boxjobs status` says so.

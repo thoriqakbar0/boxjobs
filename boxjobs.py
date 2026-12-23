@@ -49,6 +49,8 @@ BUSY = {"memory": 2, "io": 10}
 HOLD = 600
 # How many jobs of each kind run at once, whatever else is free.
 KINDS = {"browser": 3}
+# A machine that has no address after this many seconds has failed to start.
+BOOT = 180
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
 
@@ -133,6 +135,7 @@ def finish(j, state, code):
     j.update(state=state, code=code)
     j.pop("argv", None)
     j.pop("path", None)
+    j.pop("result", None)
     save(j)
 
 
@@ -224,16 +227,31 @@ def crowded(rows, j):
     return "kind" in j and len(same) >= KINDS[j["kind"]]
 
 
+def oversized(rows, j):
+    """How much jobs could use with nothing running, if this job needs more. Otherwise None."""
+    most = min(RAM, available([r for r in rows if r["state"] in HELD]))
+    return most if booked(j) > most else None
+
+
+def passed(rows, j):
+    """Whether later jobs may go first, because this one can't start whatever they do."""
+    return crowded(rows, j) or oversized(rows, j) is not None
+
+
 def next_up(rows):
-    """The queued job that starts next. Those waiting for their kind let others pass."""
+    """The queued job that starts next."""
     queued = [j for j in rows if j["state"] == "queued"]
-    return next((j for j in queued if not crowded(rows, j)), queued[0] if queued else None)
+    return next((j for j in queued if not passed(rows, j)), queued[0] if queued else None)
 
 
 def reason(rows, j):
     """Say in one line why a queued job hasn't started."""
     if crowded(rows, j):
         return f"waits until fewer than {KINDS[j['kind']]} {j['kind']} jobs are running"
+    most = oversized(rows, j)
+    if most is not None:
+        most = f"{max(0, most) / G:.1f}G"
+        return f"needs {booked(j) / G:.3g}G, but only {most} would be free with nothing running"
     first = next_up(rows)
     cores, mem = remaining(rows)
     short = []
@@ -270,6 +288,9 @@ def start(j, cores):
     j.update(state="starting", cores=cores, started=time.time(), stalled=pressure("total"))
     if "machine" not in j:
         j["needed"] = 0
+    if "hours" in j:
+        # The lease starts now, not when it was asked for.
+        j["until"] = j["started"] + j["hours"] * 3600
     save(j)
     # If the server itself runs out of memory, a job goes before T3, SSH or a machine.
     stop = ["--property=TimeoutStopSec=2", "--property=OOMScoreAdjust=500"]
@@ -329,6 +350,9 @@ def maintain(j):
             finish(j, "cancelled", 130)
         else:
             systemctl("stop", "--no-block", unit(j))
+    elif gone and "result" in j:
+        # The dispatcher was restarted after it stopped the unit.
+        finish(j, "failed" if j["result"] else "done", j["result"])
     elif gone and j["state"] == "starting":
         j.update(state="queued")
         save(j)
@@ -336,15 +360,18 @@ def maintain(j):
         note(j, "lost, probably because the machine restarted")
         finish(j, "failed", 125)
     elif s["ActiveState"] == "failed" or s["SubState"] == "exited":
-        code = int(s["ExecMainStatus"]) + (0 if s["ExecMainCode"] == "1" else 128)
-        if s["Result"] == "oom-kill":
-            code = 137
-            note(j, f"killed for going over its {j['mem'] / G:g}G memory limit")
-        measure(j, s)
+        if "result" not in j:
+            j["result"] = int(s["ExecMainStatus"]) + (0 if s["ExecMainCode"] == "1" else 128)
+            if s["Result"] == "oom-kill":
+                j["result"] = 137
+                note(j, f"killed for going over its {j['mem'] / G:g}G memory limit")
+            measure(j, s)
+            # Saved first, because the unit's own record goes away when it stops.
+            save(j)
         # Stopping also ends anything the command left in the background.
         systemctl("stop", unit(j))
         systemctl("reset-failed", unit(j))
-        finish(j, "failed" if code else "done", code)
+        finish(j, "failed" if j["result"] else "done", j["result"])
     elif j["state"] == "starting":
         j.update(state="running")
         save(j)
@@ -359,7 +386,7 @@ def tick():
             maintain(j)
     # Strictly first in, first out, so a large job is never starved by small ones.
     for j in rows:
-        if j["state"] == "queued" and not crowded(rows, j):
+        if j["state"] == "queued" and not passed(rows, j):
             cores, mem = remaining(rows)
             if j["cpu"] > len(cores) or booked(j) > mem or hold(rows, j):
                 return
@@ -393,7 +420,7 @@ def settled():
 
 def address(m):
     # Incus reports no network at all until the machine has started.
-    network = m["state"]["network"] or {}
+    network = (m["state"] or {}).get("network") or {}
     if "eth0" not in network:
         return None
     found = [a["address"] for a in network["eth0"]["addresses"] if a["family"] == "inet"]
@@ -476,7 +503,12 @@ def run_machine(i):
     incus("config", "set", name, f"limits.cpu={pins}", f"limits.memory={j['mem']}")
     incus("config", "device", "remove", name, "work", check=False)
     incus("start", name)
-    while not (ip := address(machines()[name])):
+    deadline = min(time.time() + BOOT, j["until"])
+    while not (ip := address(m := machines()[name])):
+        if m["status"] != "Running":
+            raise SystemExit(f"{name} stopped while it was starting")
+        if time.time() > deadline:
+            raise SystemExit(f"{name} got no network address in time")
         time.sleep(0.25)
     # An address comes up before services such as Docker do.
     ready = ["timeout", "60", "systemctl", "is-system-running", "--wait"]
@@ -490,7 +522,13 @@ def run_machine(i):
         j["ip"] = ip
         save(j)
     while machines()[name]["status"] == "Running":
-        if time.time() >= read(i)["until"]:
+        with queue():
+            j = read(i)
+            if time.time() >= j["until"]:
+                # Decided under the lock, so `renew` and `up` can't promise it more time.
+                j["ending"] = True
+                save(j)
+        if "ending" in j:
             print(f"lease ended; {fate(machines()[name])}, run `boxjobs up` to continue")
             stop_machine(name)
             break
@@ -499,6 +537,10 @@ def run_machine(i):
 
 def lease(rows, name):
     return next((j for j in rows if j.get("machine") == name and "code" not in j), None)
+
+
+def stopping(j):
+    return j["state"] == "cancelling" or "ending" in j
 
 
 def guard(owner, force):
@@ -517,24 +559,17 @@ def cancel(j):
 def up(a, p):
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,40}[a-z0-9]", a.name) or a.name == "base":
         p.error("use a machine name such as shop-api")
-    with queue():
-        rows = jobs()
-        j = lease(rows, a.name)
-        if not j:
-            old = machines().get(a.name)
-            if old:
-                guard(old["config"].get("user.owner"), a.force)
-            extra = {
-                "machine": a.name,
-                "until": time.time() + a.hours * 3600,
-                "mount": str(Path(a.mount).resolve(strict=True)) if a.mount else "",
-                "keep": a.keep,
-                "disk": a.disk,
-            }
-            j = add(a, rows, p, [SELF, "_machine", "ID"], a.name, extra)
-        else:
-            guard(j["owner"], a.force)
-        i = j["id"]
+    told = False
+    while True:
+        with queue():
+            j = reserve(a, p)
+        if j:
+            break
+        if not told:
+            print(f"Waiting for {a.name} to stop before starting it again.", flush=True)
+            told = True
+        time.sleep(0.25)
+    i = j["id"]
     told = False
     while not (j := read(i)).get("ip") and "code" not in j:
         if j["state"] == "queued" and not told and time.time() - j["added"] > 2:
@@ -544,12 +579,39 @@ def up(a, p):
     if "code" in j:
         print((ROOT / f"{i}.log").read_text(), file=sys.stderr)
         return j["code"] or 1
+    if stopping(j) or machines().get(a.name, {}).get("status") != "Running":
+        raise SystemExit(f"{a.name} is being stopped. Run `boxjobs up {a.name}` again")
     # The machine may have been running already, so its options were not applied at start.
     configure(a.name, a.keep, a.disk)
     print(f"{a.name} is ready at {j['ip']} until {clock(j['until'])}")
     print(f"Run commands with: incus exec {a.name} -- COMMAND")
     print(f"When it stops: {fate(machines()[a.name])}")
     return 0
+
+
+def reserve(a, p):
+    """The machine's reservation, made if it has none. None while an old one is being stopped."""
+    rows = jobs()
+    j = lease(rows, a.name)
+    if j and stopping(j):
+        guard(j["owner"], a.force)
+        return None
+    if not j:
+        old = machines().get(a.name)
+        if old:
+            guard(old["config"].get("user.owner"), a.force)
+        extra = {
+            "machine": a.name,
+            "until": time.time() + a.hours * 3600,
+            "hours": a.hours,
+            "mount": str(Path(a.mount).resolve(strict=True)) if a.mount else "",
+            "keep": a.keep,
+            "disk": a.disk,
+        }
+        j = add(a, rows, p, [SELF, "_machine", "ID"], a.name, extra)
+    else:
+        guard(j["owner"], a.force)
+    return j
 
 
 def down(a):
@@ -564,9 +626,12 @@ def down(a):
     while j and "code" not in read(j["id"]):
         time.sleep(0.25)
     if a.action == "rm":
-        if a.name in machines():
-            incus("delete", "--force", a.name)
+        # Checked and deleted under one lock, or `up` could start it again in between.
         with queue():
+            if lease(jobs(), a.name):
+                raise SystemExit(f"{a.name} was started again, so it was not deleted")
+            if a.name in machines():
+                incus("delete", "--force", a.name)
             forget(a.name)
     elif a.name in (left := machines()):
         print(f"{a.name} is stopped, {fate(left[a.name])}")
@@ -578,6 +643,9 @@ def renew(a):
         if not j:
             raise SystemExit(f"{a.name} is not running")
         guard(j["owner"], a.force)
+        if stopping(j):
+            raise SystemExit(f"{a.name} is stopping. Start it again with `boxjobs up {a.name}`")
+        j["hours"] = a.hours
         j["until"] = time.time() + a.hours * 3600
         save(j)
     print(f"{a.name} now runs until {clock(j['until'])}")
@@ -860,6 +928,8 @@ def status(rows):
             continue
         kind = "machine" if "machine" in j else "job"
         when = f"until {clock(j['until'])}" if "until" in j else f"since {clock(j['added'])}"
+        if j["state"] == "queued" and "hours" in j:
+            when = f"for {j['hours']:g}h once it starts"
         size = f"{j['cpu']} CPU {j['mem'] / G:.3g}G"
         if booked(j) < j["mem"]:
             size = f"{j['cpu']} CPU {booked(j) / G:.3g}G, limit {j['mem'] / G:.3g}G"
