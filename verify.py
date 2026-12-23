@@ -165,6 +165,38 @@ assert all(0 <= v <= 101 for v in j["busy"].values()) and "stalled" not in j, j
 assert j["key"] == job(two)["key"] != job(e)["key"] and "argv" not in j, j
 ok("finished jobs keep what they used, under a key for the command")
 
+work = "x = bytearray(700 << 20)\nimport time\ntime.sleep(2)  # " + str(time.time())
+sizes = []
+for _ in range(2):
+    first = job(cli("list").splitlines()[-1].split()[0])["id"]
+    cli("run", "--", "python3", "-c", work)
+    sizes.append(job(first + 1))
+new, known = sizes
+assert (new["expect"], new["mem"]) == (4 << 30, 8 << 30), new
+assert 700 << 20 <= new["needed"] < 800 << 20, new
+assert (known["expect"], known["mem"]) == (1 << 30, 3 << 30), known
+ok("run learns a size from the first run, with room to grow before it is killed")
+
+# Each has a 3G limit, so without the learned size the second would not fit beside the first.
+both = [submit(1, "python3", "-c", work, mem="3G") for _ in range(2)]
+expect(both[0], "running")
+expect(both[1], "running")
+assert job(both[0])["state"] == "running", job(both[0])
+assert "CPU 1G, limit 3G" in cli("status"), cli("status")
+for i in both:
+    cli("wait", i)
+ok("jobs count for what they are expected to need")
+
+grow = "import sys\nprint(open('/proc/self/oom_score_adj').read())"
+assert cli("logs", (cli("run", "--", "python3", "-c", grow), str(known["id"] + 3))[1]) == "500"
+ok("a job is stopped before the rest of the server when memory runs out")
+
+cache = "dd if=/dev/zero of=/var/tmp/v bs=1M count=600 2>&1; sleep 1; rm /var/tmp/v"
+i = submit(1, "sh", "-c", cache, mem="1G")
+cli("wait", i)
+assert job(i)["peak"] > 500 << 20 and job(i)["needed"] < 200 << 20, job(i)
+ok("cached files don't count as needed")
+
 left = sp.check_output(["systemctl", "list-units", "--all", "--plain", "--no-legend", "boxjob-*"])
 assert not left.strip(), left
 ok("no job units left behind")

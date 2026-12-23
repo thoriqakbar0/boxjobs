@@ -19,10 +19,12 @@ Jobs run as root with full access to the server. This shares resources between t
 ## Jobs
 
 ```sh
-boxjobs run --cpu 8 --mem 8G --why "unit tests" -- pnpm test
+boxjobs run -- pnpm test
 ```
 
-`run` waits for its turn, shows the output as it appears and returns the command's exit code. If it has to wait, it says why. At the end it says what the job used, so you can ask for less next time. Interrupting it cancels the job. These messages go to stderr.
+`run` waits for its turn, shows the output as it appears and returns the command's exit code. If it has to wait, it says why. At the end it says what the job used, so you can check the guess. Interrupting it cancels the job. These messages go to stderr.
+
+You don't have to give a size. `run` sets aside what the same command needed in its last five good runs in that project, in any worktree, plus 30%. A new command gets 4G. The job may use at least twice that before it is killed, so a wrong guess rarely matters. Every job gets 4 CPU. Set your own with `--cpu`, `--mem` (the limit it is killed at) and `--why` (shown to other agents).
 
 To queue a command and come back later:
 
@@ -37,7 +39,7 @@ Each job gets its own cores, so `nproc` reports the number it asked for. A job t
 
 Jobs run in the folder you submit from, with your `PATH` and a minimal environment. Pass other variables with `env NAME=value`, and use `sh -c` for pipelines. Arguments are stored until the job ends, and output stays in `~/.local/state/boxjobs`, so keep secrets out of both.
 
-For each finished job, boxjobs also keeps its peak memory (which includes files it read), its CPU time, how long memory and disk stalled the server while it ran, and a hash that identifies the command and project.
+For each finished job, boxjobs also keeps its peak memory (with and without cached files), its CPU time, how long memory and disk stalled the server while it ran, and a hash that identifies the command and project.
 
 `wait` returns the command's exit code, 128 plus the signal number, 130 if cancelled, 127 for a missing command, 126 if it couldn't start or 125 if a reboot interrupted it.
 
@@ -86,6 +88,8 @@ A folder keeps its numbers until it is deleted. Ports come from 20000 to 29999.
 
 The pool leaves 4 cores and 12 GiB for the system. Jobs wait when live free memory is short, even if the pool has room.
 
+A job counts for what its command is expected to need, or for what it really needs once that is more. A command boxjobs hasn't seen finish counts for its whole limit. Machines always count in full. 2 GiB stays free in case running jobs grow, and if the server still runs out, a job is stopped before T3 or SSH.
+
 ## Verify
 
 On the server, with an idle queue:
@@ -101,7 +105,7 @@ The first covers the queue and takes about 30 seconds. The second creates and de
 To run them without touching the live queue, use a separate machine on a server that already has boxjobs:
 
 ```sh
-./testbed.sh up            # a machine with its own Incus, from the live pool: 4 CPU, 6G, 6 hours
+./testbed.sh up            # a machine with its own Incus, from the live pool: 4 CPU, 8G, 6 hours
 ./testbed.sh install .     # copy this checkout into it and run its install.sh
 ./testbed.sh verify        # all three, or name them: verify verify_machines verify_disk
 ./testbed.sh rm            # delete the machine and its storage
