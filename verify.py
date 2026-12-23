@@ -1,5 +1,6 @@
 """Exercise the installed boxjobs with short jobs. Needs an idle queue."""
 
+import fcntl
 import json
 import os
 import subprocess as sp
@@ -94,6 +95,75 @@ ok("exit codes, arguments, folder and clean environment")
 cli("submit", "--cpu", str(pool + 1), "--", "true", code=2)
 cli("submit", "--mem", "900G", "--", "true", code=2)
 ok("requests larger than the pool are refused")
+
+r = sp.run(
+    ["boxjobs", "run", "--mem", "300M", "--", "sh", "-c", "echo ID; echo bad >&2; exit 9"],
+    capture_output=True,
+    text=True,
+    timeout=25,
+    check=False,
+)
+assert (r.returncode, r.stdout) == (9, "ID\nbad\n"), r
+assert "failed in" in r.stderr and "of 0.293G" in r.stderr, r.stderr
+ok("run shows the output, returns the exit code and says what the job used")
+
+hold = submit(pool, "sleep", "60")
+expect(hold, "running")
+behind = submit(pool, "true")
+pipes = {"stdout": sp.PIPE, "stderr": sp.PIPE, "text": True}
+waiting = sp.Popen(["boxjobs", "run", "--", "echo", "never"], **pipes)
+line = waiting.stderr.readline()
+assert f"is behind job {behind} (true), which needs {pool} CPU and 0 are free" in line, line
+assert f"Next: job {behind} needs {pool} CPU" in cli("status")
+waiting.terminate()
+assert waiting.wait(10) == 143 and "never" not in waiting.stdout.read()
+last = int(behind) + 1
+cli("wait", str(last), code=130)
+
+# Hold the queue, so both signals arrive while the first one waits to cancel.
+twice = sp.Popen(["boxjobs", "run", "--", "echo", "never"], **pipes)
+twice.stderr.readline()
+with (root / "lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    twice.terminate()
+    time.sleep(0.5)
+    twice.terminate()
+    time.sleep(0.5)
+assert twice.wait(10) == 143
+cli("wait", str(last + 1), code=130)
+ok("run says why it waits, and interrupting it, even twice, cancels the job")
+
+read_end, write_end = os.pipe()
+os.set_blocking(write_end, False)
+while True:
+    try:
+        os.write(write_end, b"x" * 65536)
+    except BlockingIOError:
+        break
+os.set_blocking(write_end, True)
+stuck = sp.Popen(["boxjobs", "run", "--", "true"], stdout=sp.DEVNULL, stderr=write_end)
+time.sleep(2)
+cli("list")
+stuck.kill()
+stuck.wait()
+os.close(read_end)
+os.close(write_end)
+cli("cancel", str(last + 2))
+ok("a reader that stops reading doesn't freeze the queue")
+cli("cancel", behind)
+cli("cancel", hold)
+cli("wait", hold, code=130)
+
+busy = "x = bytearray(200 << 20)\nimport time\nt = time.time()\nwhile time.time() - t < 2: pass"
+one, two = (submit(1, "python3", "-c", busy, mem="400M") for _ in range(2))
+cli("wait", one)
+cli("wait", two)
+j = job(one)
+assert 200 << 20 <= j["peak"] <= 400 << 20 and 1.5 < j["cpu_seconds"] < 4, j
+assert 2 <= j["ended"] - j["started"] < 10 and set(j["busy"]) == {"memory", "io"}, j
+assert all(0 <= v <= 101 for v in j["busy"].values()) and "stalled" not in j, j
+assert j["key"] == job(two)["key"] != job(e)["key"] and "argv" not in j, j
+ok("finished jobs keep what they used, under a key for the command")
 
 left = sp.check_output(["systemctl", "list-units", "--all", "--plain", "--no-legend", "boxjob-*"])
 assert not left.strip(), left

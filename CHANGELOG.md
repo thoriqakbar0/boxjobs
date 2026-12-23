@@ -8,3 +8,7 @@
 - Added owner tracking, so agents can see who holds what and can't stop each other's work by accident.
 - Added disk limits for machines, `--disk` to change them and `boxjobs disk` to show free space and each machine's size.
 - Machines stopped for 3 days are now deleted with their files. Use `--keep` to prevent it.
+- Added `boxjobs run`, which waits, shows the output, returns the exit code and says why a job is waiting.
+- `boxjobs status` now says what the next job is waiting for.
+- Each finished job now keeps its peak memory, CPU time, end time and how busy the server was.
+- Saved files now survive a sudden reset of the server.
