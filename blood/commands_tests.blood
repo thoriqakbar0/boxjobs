@@ -1,0 +1,29 @@
+/// The commands' own helpers.
+namespace boxjobs
+
+test "finds the project and its main checkout" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/shop/.git/worktrees/a")?
+        std.sys.Fs.make_dir_all("/w/a/src/deep")?
+        std.sys.Fs.make_dir_all("/w/plain")?
+        std.sys.Fs.write("/w/a/.git", std.bytes.of_str("gitdir: /w/shop/.git/worktrees/a\n"))?
+        assert project(Text.of("/w/a/src/deep"))? == Text.of("/w/a")
+        assert repository(Text.of("/w/a"))? == Text.of("/w/shop")
+        assert repository(Text.of("/w/shop"))? == Text.of("/w/shop")
+        // No project at all, up to the root.
+        assert project(Text.of("/w/plain"))? == Text.of("/w/plain")
+        assert repository(Text.of("/w/plain"))? == Text.of("/w/plain")
+    }
+}
+
+test "replaces like str.replace" {
+    assert swap(Text.of("/w/a/x:/w/a"), Text.of("/w/a"), ".") == Text.of("./x:.")
+    assert swap(Text.of("aaa"), Text.of("aa"), "b") == Text.of("ba")
+    assert swap(Text.of(""), Text.of("a"), "b") == Text.of("")
+}
+
+test "accepts the same machine names" {
+    for good in ["ab", "a1", "shop-api"] { assert is_machine_name(good) }
+    for bad in ["", "a", "base", "1ab", "ab-", "-ab", "Ab", "a_b", "é1"] { assert !is_machine_name(bad) }
+    assert is_machine_name(std.text.repeat("a", 42)) && !is_machine_name(std.text.repeat("a", 43))
+}

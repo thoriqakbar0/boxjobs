@@ -1,0 +1,66 @@
+/// Saved jobs and ports, as the Python and Rust versions write them.
+namespace boxjobs
+
+test "reads what python wrote" {
+    // From before owners, leases, `keep` and `disk`.
+    let old = std.json.decode<Job>("""
+{"id": 1, "state": "cancelled", "name": "sh", "cwd": "/root", "cpu": 32, "mem": 268435456, "cores": [4, 5], "code": 130}
+""")?
+    assert old.state is .Cancelled && old.code == .Some(130) && old.keep is .None
+    let text = """
+{"id": 7, "state": "running", "name": "shop", "argv": ["/usr/local/bin/boxjobs", "_machine", "7"], "path": "/usr/bin", "cwd": "/root", "cpu": 4, "mem": 4294967296, "owner": "t", "why": "caf\\u00e9 \\udcff", "added": 1797977704.4372041, "machine": "shop", "until": 1798006504.5, "mount": "", "keep": false, "disk": null, "cores": [4, 5, 6, 7], "started": 1797977704.77, "ip": "10.77.0.9"}
+"""
+    let machine = std.json.decode<Job>(text)?
+    assert machine.code is .None && machine.disk is .None && machine.state.held()
+    let saved = std.json.encode(machine)
+    // Python treats a missing code as unfinished, so an empty one must not appear.
+    assert !saved.contains("code") && !saved.contains("null")
+    assert saved.contains("\"caf\\u00e9 \\udcff\"")
+}
+
+/// This version must not lose anything that boxjobs.py saves.
+test "keeps every field" {
+    let all = "{\"id\":9,\"state\":\"running\",\"name\":\"sh\",\"argv\":[\"sh\"],\"path\":\"/bin\",\"cwd\":\"/\",\"cpu\":1,\"mem\":5,\"owner\":\"t\",\"why\":\"w\",\"added\":1.5,\"machine\":\"m\",\"until\":2.5,\"hours\":8.5,\"mount\":\"/a\",\"keep\":true,\"disk\":7,\"cores\":[4],\"started\":1.5,\"ip\":\"10.0.0.1\",\"key\":\"k\",\"kind\":\"browser\",\"expect\":3,\"needed\":2,\"ending\":true,\"oversized\":1.5,\"held\":1.5,\"stalled\":{\"io\":12.5},\"busy\":{\"io\":0.5},\"peak\":4,\"cpu_seconds\":0.5,\"ended\":3.5,\"result\":1,\"code\":1}"
+    assert std.json.encode(std.json.decode<Job>(all)?) == all
+}
+
+test "a half-written job is an error that names the file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(ROOT)?
+        for text in ["", "{", "{\"id\": 1, \"state\": \"done\"", "[]", "{\"id\": 1, \"state\": \"lost\"}"] {
+            std.sys.Fs.write("$ROOT/1.json", std.bytes.of_str(text))?
+            let problem = try { let _ = read(1)?; "" } catch {
+                Say { text } => text,
+                std.sys.IoError { .. } => "could not read",
+            }
+            assert problem.starts_with("$ROOT/1.json: bad JSON at byte ")
+        }
+    }
+}
+
+test "port keys keep folders and machines apart" {
+    let found = parse_ports("ports", "{\"/a:b:web\": 20000, \"/caf\\udce9:api\": 20001, \"shop:3000\": 20002}")?
+    assert found.len() == 3
+    assert folder(found[0].key) == .Some(std.path.OsPath.from_bytes("/a:b"))
+    assert folder(found[1].key) == .Some(std.path.OsPath.from_bytes(Text.from(['/', 'c', 'a', 'f', 0xE9]).bytes))
+    assert folder(found[2].key) is .None
+}
+
+test "remembers only the last finished jobs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(ROOT)?
+        let rows: Vec<Job> = []
+        for id in 1..=KEEP + 2 {
+            let j = draft(Text.of("sh"), G)
+            j.id = id
+            // The first one still runs, so it stays however old it is.
+            if id > 1 { j.code = .Some(0) }
+            j.save()?
+            touch(log_path(id))?
+            rows.push(j)
+        }
+        prune(rows)?
+        assert saved()?.len() == KEEP + 1
+        assert std.sys.Fs.exists(log_path(1))? && !std.sys.Fs.exists(log_path(2))?
+    }
+}

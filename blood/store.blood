@@ -1,0 +1,198 @@
+/// The files that hold jobs and ports. The Python and Rust versions read and write the same ones.
+namespace boxjobs
+
+pub const ROOT: str = "/root/.local/state/boxjobs"
+
+/// How many finished jobs are remembered.
+const KEEP: u64 = 500
+
+/// A message for the person running boxjobs. It ends the command with exit code 1.
+pub struct Say { text: str }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum State { Queued, Starting, Running, Cancelling, Cancelled, Done, Failed }
+
+/// Whether the job holds its cores and memory.
+pub fn State.held(s: State) -> bool { s is .Starting | .Running | .Cancelling }
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .Queued => "queued",
+        .Starting => "starting",
+        .Running => "running",
+        .Cancelling => "cancelling",
+        .Cancelled => "cancelled",
+        .Done => "done",
+        .Failed => "failed",
+    }
+}
+
+/// A job, or the reservation that holds a machine open. A finished one has a code.
+///
+/// A field that only boxjobs.py knows is lost when this version saves the job. Add it here too.
+@derive(std.Json)
+pub struct Job {
+    id: u64
+    state: State
+    name: Text
+    @std.Json(omit_empty) argv: Option<Vec<Text>> = .None
+    @std.Json(omit_empty) path: Option<Text> = .None
+    cwd: Text
+    cpu: u64
+    mem: u64
+    @std.Json(default) owner: Text
+    @std.Json(default) why: Text
+    @std.Json(default) added: f64
+    @std.Json(omit_empty) machine: Option<str> = .None
+    @std.Json(omit_empty) until: Option<f64> = .None
+    /// Lease length.
+    @std.Json(omit_empty) hours: Option<f64> = .None
+    @std.Json(omit_empty) mount: Option<Text> = .None
+    @std.Json(omit_empty) keep: Option<bool> = .None
+    @std.Json(omit_empty) disk: Option<u64> = .None
+    @std.Json(omit_empty) cores: Option<Vec<u64>> = .None
+    @std.Json(omit_empty) started: Option<f64> = .None
+    @std.Json(omit_empty) ip: Option<str> = .None
+    /// Identifies the command and project, so sizes can be learned.
+    @std.Json(omit_empty) key: Option<str> = .None
+    @std.Json(omit_empty) kind: Option<str> = .None
+    /// Memory it should need. `mem` is the limit it is killed at.
+    @std.Json(omit_empty) expect: Option<u64> = .None
+    /// The most memory it has needed so far.
+    @std.Json(omit_empty) needed: Option<u64> = .None
+    /// Set when a machine's lease has ended and it is being stopped.
+    @std.Json(omit_empty) ending: Option<bool> = .None
+    /// Since when it has needed more memory than the server can free.
+    @std.Json(omit_empty) oversized: Option<f64> = .None
+    /// Since when it has waited for an overloaded server.
+    @std.Json(omit_empty) held: Option<f64> = .None
+    /// Pressure totals at its start. `busy` is what became of them, in percent.
+    @std.Json(omit_empty) stalled: Option<Map<str, f64>> = .None
+    @std.Json(omit_empty) busy: Option<Map<str, f64>> = .None
+    @std.Json(omit_empty) peak: Option<u64> = .None
+    @std.Json(omit_empty) cpu_seconds: Option<f64> = .None
+    @std.Json(omit_empty) ended: Option<f64> = .None
+    /// The exit code, while its unit is still being cleaned up.
+    @std.Json(omit_empty) result: Option<i64> = .None
+    @std.Json(omit_empty) code: Option<i64> = .None
+}
+
+pub fn Job.unit(j: Job) -> str { "boxjob-${j.id}.service" }
+
+pub fn Job.save(j: Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace("${j.id}.tmp", "${j.id}.json", std.json.encode(j))?
+}
+
+pub fn Job.finish(mut j: Job, state: State, code: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.state = state
+    j.code = .Some(code)
+    j.argv = .None
+    j.path = .None
+    j.result = .None
+    j.save()?
+}
+
+/// Add a line to the job's own log.
+pub fn Job.note(j: Job, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.open(log_path(j.id), .Append)?
+    defer std.sys.Fs.close_quiet(move log)
+    std.sys.Fs.write_all(log, "boxjobs: $text\n")?
+}
+
+pub fn log_path(id: u64) -> str { "$ROOT/$id.log" }
+
+/// Tells the dispatcher that there is work.
+pub fn flag() -> str { "$ROOT/active" }
+
+/// Write a whole file. A sudden reset leaves the old one or the new one, never half of one.
+fn replace(tmp: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.sys.Fs.open("$ROOT/$tmp", .Truncate)?
+    {
+        errdefer std.sys.Fs.close_quiet(move out)
+        std.sys.Fs.write_all(out, text)?
+        std.sys.Fs.sync(out, .Stable)?
+    }
+    std.sys.Fs.close(move out)?
+    std.sys.Fs.rename("$ROOT/$tmp", "$ROOT/$name")?
+}
+
+/// Hold the queue until the handle is closed.
+pub fn lock() -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open("$ROOT/lock", .Append)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .Exclusive)?
+    file
+}
+
+pub fn read(id: u64) -> Job needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let path = "$ROOT/$id.json"
+    let text = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => fail Say { text: "Unknown job $id" },
+        _ => ?
+    }
+    parse<Job>(path, text)?
+}
+
+fn parse<T: std.Json>(path: str, text: [u8]) -> T fails { Say } {
+    try { std.json.decode_bytes<T>(text)? } catch {
+        e => fail Say { text: "$path: bad JSON at byte ${e.at}, expected ${e.expected}" },
+    }
+}
+
+/// The numbers of all saved jobs, lowest first.
+fn saved() -> Vec<u64> needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let ids: Vec<u64> = []
+    for entry in std.sys.Fs.list(ROOT)? {
+        if !entry.name.ends_with(".json") { continue }
+        let stem = entry.name.replace(".json", "")
+        ids.push(std.num.parse_u64(stem) ?? { fail Say { text: "$ROOT/$stem.json is not a job" } })
+    }
+    ids.sort()
+    ids
+}
+
+pub fn jobs() -> Vec<Job> needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let rows: Vec<Job> = []
+    for id in saved()? { rows.push(read(id)?) }
+    rows
+}
+
+/// Jobs without an exit code. Adds the finished ones to `done`, so each is read only once.
+pub fn unfinished(mut done: Set<u64>) -> Vec<Job> needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let still: Set<u64> = Set.new()
+    let rows: Vec<Job> = []
+    // Starts `done` afresh, because a file deleted by hand frees its number for a new job.
+    for id in saved()? {
+        if done.contains(id) {
+            still.insert(id)
+            continue
+        }
+        let j = read(id)?
+        if j.code is .Some(_) { still.insert(id) } else { rows.push(j) }
+    }
+    done = still
+    rows
+}
+
+/// Forget the oldest finished jobs.
+pub fn prune(rows: Vec<Job>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ended = [j.id for j in rows if j.code is .Some(_)]
+    if ended.len() <= KEEP { return }
+    for id in ended[..ended.len() - KEEP] {
+        remove("$ROOT/$id.json")?
+        remove(log_path(id))?
+    }
+}
+
+/// Remove a file if it is there.
+pub fn remove(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => {},
+        _ => ?
+    }
+}
+
+pub fn touch(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(std.sys.Fs.open(path, .Append)?)?
+}

@@ -1,0 +1,254 @@
+/// The real server behind the queue: the kernel's figures and systemd.
+namespace boxjobs
+
+extern service Posix {
+    fn umask(mode: u32) -> u32 = "umask"
+    fn sysconf(name: i32) -> i64 = "sysconf"
+    fn statvfs(path: std.ffi.CStr, mut found: Volume) -> i32 = "statvfs"
+    fn getcwd(mut name: [u8]) -> i64 = "getcwd"
+    fn poll(mut files: [PollFd], milliseconds: i32) -> i32 = "poll"
+}
+
+/// Linux's numbers for `sysconf`.
+const PAGE_SIZE: i32 = 30
+const PHYSICAL_PAGES: i32 = 85
+const PROCESSORS: i32 = 84
+
+const GROUPS: str = "/sys/fs/cgroup"
+
+pub fn private_files() needs { Posix } { let _ = Posix.umask(0o77) }
+
+/// A file the kernel keeps, or nothing if it isn't there. Groups go away when their job ends.
+fn kernel_file(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+/// The number after a label at the start of a line.
+fn labelled(info: str, label: str) -> Option<u64> {
+    for line in info.lines() {
+        if !line.starts_with(label) { continue }
+        let rest = line[label.len()..].clone()
+        let words = [w.clone() for w in rest.split(" ") if !w.is_empty()]
+        if words.is_empty() { return .None }
+        return (try std.num.parse_u64(words[0])).ok()
+    }
+    .None
+}
+
+fn part(info: str, label: str) -> u64 { labelled(info, label) ?? 0 }
+
+fn job_group(id: u64) -> str { "$GROUPS/$SLICE/boxjob-$id.service" }
+
+pub layer Gauges.Live: Gauges needs { std.sys.Fs, Posix } {
+    fn pool() -> Pool {
+        let ram = (Posix.sysconf(PAGE_SIZE) * Posix.sysconf(PHYSICAL_PAGES)).to_u64() / G
+        let cpus = Posix.sysconf(PROCESSORS).to_u64()
+        Pool { first: 4, cores: if cpus > 4 { cpus - 4 } else { 0 }, ram: if ram > 12 { (ram - 12) * G } else { 0 } }
+    }
+
+    fn pressure(field: str) -> Map<str, f64> {
+        let found: Map<str, f64> = Map.new()
+        for b in BUSY {
+            // Some kernels don't keep these figures.
+            for line in kernel_file("/proc/pressure/${b.name}").lines() {
+                if !line.starts_with("full ") { continue }
+                for word in line.split(" ") {
+                    if word.starts_with("$field=") {
+                        if (try std.num.parse_f64(word[field.len() + 1..])).ok() is .Some(v) {
+                            found.insert(b.name.clone(), v)
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn using(id: u64) -> u64 {
+        let stat = kernel_file("${job_group(id)}/memory.stat")
+        let current = std.num.parse_u64(kernel_file("${job_group(id)}/memory.current").trim()) ?? 0
+        let cached = part(stat, "active_file ") + part(stat, "inactive_file ")
+        if current > cached { current - cached } else { 0 }
+    }
+
+    fn available(running: Vec<u64>) -> i64 fails { std.sys.IoError } {
+        let free = part(std.sys.Fs.read_text("/proc/meminfo") ?? "", "MemAvailable:") * 1024
+        // Shared memory counts only for jobs that run. Files that ended jobs left in /tmp stay in
+        // the slice's own total, and that memory is not coming back.
+        let used = part(kernel_file("$GROUPS/$SLICE/memory.stat"), "anon ")
+        for id in running { used += part(kernel_file("${job_group(id)}/memory.stat"), "shmem ") }
+        for entry in std.sys.Fs.list(GROUPS)? {
+            if !entry.name.starts_with("lxc.payload.") { continue }
+            let stat = kernel_file("$GROUPS/${entry.name}/memory.stat")
+            used += part(stat, "anon ") + part(stat, "shmem ")
+        }
+        (free + used).to_i64() - FLOOR.to_i64()
+    }
+}
+
+/// What a finished program wrote, and its exit code.
+pub struct Ran { code: i64, out: str, err: str }
+
+fn exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+pub fn exec(argv: Vec<Text>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let words = [std.bytes.Bytes.from_vec(a.bytes.clone()) for a in argv]
+    let done = std.sys.run_bytes_batch([std.sys.RawCommand.new(move words)], 1)?
+    if done[0].spawn is .Some(problem) { fail problem.clone() }
+    Ran {
+        code: exit_code(done[0].status),
+        out: std.text.from_utf8_lossy(done[0].stdout),
+        err: std.text.from_utf8_lossy(done[0].stderr),
+    }
+}
+
+pub fn exec_str(argv: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    exec([Text.of(a) for a in argv])?
+}
+
+pub fn systemctl(args: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["/usr/bin/systemctl"]
+    for a in args { argv.push(a.clone()) }
+    exec_str(argv)?
+}
+
+fn joined(prefix: str, value: Text) -> Text {
+    let out = std.bytes.of_str(prefix)
+    for b in value.bytes { out.push(b) }
+    Text { bytes: out }
+}
+
+const SHOWN: str = "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MemoryPeak,CPUUsageNSec"
+
+pub layer Units.Live: Units needs { std.sys.Process } {
+    fn show(id: u64) -> Unit fails { Say, std.sys.IoError } {
+        let r = systemctl(["show", "boxjob-$id.service", "-p", SHOWN])?
+        if r.code != 0 { fail Say { text: r.err } }
+        let fields: Map<str, str> = Map.new()
+        for line in r.out.lines() {
+            let at = line.find("=") ?? { continue }
+            fields.insert(line[..at].clone(), line[at + 1..].clone())
+        }
+        let value = shown_as(fields, "ActiveState")
+        let ended = value == "failed" || shown_as(fields, "SubState") == "exited"
+        let status = std.num.parse_i64(shown_as(fields, "ExecMainStatus")) ?? 0
+        let signalled = shown_as(fields, "ExecMainCode") != "1"
+        Unit {
+            gone: shown_as(fields, "LoadState") == "not-found",
+            exit: if ended { .Some(if signalled { status + 128 } else { status }) } else { .None },
+            stopped: value == "inactive" || value == "failed",
+            starved: shown_as(fields, "Result") == "oom-kill",
+            // systemd says "[not set]" for a job too short to measure.
+            peak: (try std.num.parse_u64(shown_as(fields, "MemoryPeak"))).ok(),
+            cpu_ns: (try std.num.parse_u64(shown_as(fields, "CPUUsageNSec"))).ok(),
+        }
+    }
+
+    fn start(j: Job) -> Option<str> fails { std.sys.IoError } {
+        let r = exec(unit_command(j))?
+        if r.code == 0 { .None } else { .Some(r.err.trim().clone()) }
+    }
+
+    fn stop(id: u64, wait: bool) fails { std.sys.IoError } {
+        let unit = "boxjob-$id.service"
+        let _ = if wait { systemctl(["stop", unit])? } else { systemctl(["stop", "--no-block", unit])? }
+    }
+
+    fn forget(id: u64) fails { std.sys.IoError } {
+        let _ = systemctl(["reset-failed", "boxjob-$id.service"])?
+    }
+}
+
+fn shown_as(fields: Map<str, str>, name: str) -> str { fields.lookup(name) ?? "" }
+
+/// The command that starts a job in a unit of its own.
+fn unit_command(j: Job) -> Vec<Text> {
+    let cores: Vec<str> = if j.cores is .Some(list) { ["$c" for c in list] } else { [] }
+    let argv = [Text.of(a) for a in [
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--expand-environment=no",
+        "--service-type=exec",
+        "--remain-after-exit",
+        "--uid=root",
+        "--unit=${j.unit()}",
+        "--slice=$SLICE",
+        "--property=AllowedCPUs=${std.text.join(cores, ",")}",
+        "--property=MemoryMax=${j.mem}",
+        "--property=MemorySwapMax=0",
+        "--property=OOMPolicy=kill",
+        "--property=StandardOutput=append:${log_path(j.id)}",
+        "--property=StandardError=append:${log_path(j.id)}",
+    ]]
+    argv.push(joined("--working-directory=", j.cwd))
+    argv.push(joined("--setenv=PATH=", j.path ?? Text.of("")))
+    if j.machine is .Some(machine) {
+        // Runs however the unit ends, so a machine never outlives its reservation.
+        argv.push(Text.of("--property=TimeoutStopSec=40"))
+        argv.push(Text.of("--property=ExecStopPost=$SELF _stop $machine"))
+    } else {
+        // If the server itself runs out of memory, a job goes before T3, SSH or a machine.
+        argv.push(Text.of("--property=TimeoutStopSec=2"))
+        argv.push(Text.of("--property=OOMScoreAdjust=500"))
+    }
+    // The shell reports a missing command as 127 in the job's own log.
+    for a in ["--", "/bin/sh", "-c", "exec \"$$@\"", "sh"] { argv.push(Text.of(a)) }
+    if j.argv is .Some(words) {
+        for w in words { argv.push(w.clone()) }
+    }
+    argv
+}
+
+/// The start of Linux's `struct statvfs`, which is 112 bytes long.
+@repr(C)
+struct Volume {
+    block: u64 = 0
+    unit: u64 = 0
+    blocks: u64 = 0
+    unused: u64 = 0
+    usable: u64 = 0
+    rest: [u64; 9] = [0; 9]
+}
+
+@repr(C)
+@derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 = 0 }
+
+/// Bytes in total, used, and free for use, on a disk.
+@derive(Copy)
+pub struct Space { total: u64, used: u64, free: u64 }
+
+/// The disk that holds a folder.
+pub fn space(path: str) -> Space needs { Posix } fails { Say } {
+    let v = Volume {}
+    let answer = provide { std.mem.Arena } {
+        try { Posix.statvfs(std.ffi.CStr.from_str(path)?, mut v) } catch { std.Malformed { .. } => -1 }
+    }
+    if answer != 0 { fail Say { text: "$path: can't read how full it is" } }
+    Space { total: v.blocks * v.unit, used: (v.blocks - v.unused) * v.unit, free: v.usable * v.unit }
+}
+
+/// The folder this command runs in.
+pub fn here() -> Text needs { Posix } fails { Say } {
+    let name: [u8; 4096] = [0; 4096]
+    if Posix.getcwd(mut name) == 0 { fail Say { text: "The current folder is gone" } }
+    let end: u64 = 0
+    while name[end] != 0 { end += 1 }
+    Text.from(name[..end])
+}
+
+/// Whether a small write to this file would go through at once. Waits up to 100 ms for that.
+pub fn writable(fd: i32) -> bool needs { Posix } {
+    let wanted: i16 = 4
+    let files = [PollFd { fd, events: wanted }]
+    Posix.poll(mut files, 100) > 0
+}
