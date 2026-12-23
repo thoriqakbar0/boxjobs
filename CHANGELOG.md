@@ -31,3 +31,4 @@
 - When the server runs out of memory, machines now go before T3 and its agents. They also get less of a busy CPU than T3. Both apply from a machine's next start.
 - Fixed `boxjobs status` failing for everyone when a job's `--why` or folder wasn't valid UTF-8.
 - One job or machine stuck at its own memory limit no longer makes the others wait. `boxjobs status` names it.
+- Added an order of projects in `/etc/boxjobs.json`. Waiting work of a higher project starts first, and other work gets its turn after 30 minutes at most, except before the first project. `boxjobs status` shows each job's level.

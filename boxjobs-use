@@ -31,3 +31,13 @@ systemctl stop boxjobs
 ln -sfn "$program" $link.new
 mv -T $link.new $link
 echo "boxjobs now runs the $1 version"
+if [ "$1" = rust ]; then
+    cat >&2 <<'TEXT'
+WARNING: the Rust version is behind the Python version. While it runs:
+  - a full disk or a damaged job file can stop the queue for good
+  - /etc/boxjobs.json is ignored, so no project goes first
+  - jobs have no time limit, and small ones wait behind a large one
+  - T3 can be stopped before machines when memory runs out
+Go back with: boxjobs-use python
+TEXT
+fi

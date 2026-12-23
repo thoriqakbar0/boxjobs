@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import json
 import math
@@ -23,6 +24,8 @@ ROOT = Path("/root/.local/state/boxjobs")
 FLAG = ROOT / "active"
 # What stops the dispatcher from doing its work. In memory, so a full disk can't hide it.
 PROBLEM = Path("/run/boxjobs.problem")
+# Which projects go first. The only place that says so: no command can choose or raise a level.
+ORDER = Path("/etc/boxjobs.json")
 G = 1024**3
 # Cores 0-3 and 12 GiB stay free for T3, its agents, SSH and the system.
 CORES = range(4, os.cpu_count())
@@ -62,10 +65,17 @@ PATIENCE = 60
 WAIT = 600
 # Jobs are stopped after this many hours, unless they ask for another limit.
 LIMIT = 2
-# When memory runs out, jobs (500) go first, then machines, then agents (300) and T3 (100).
+# A job of a lower level that waited this many minutes goes before all but the first level.
+# The settings file can say otherwise.
+TURN = 30
+# When memory runs out, jobs (500) go first, then machines, then the first level and agents (300),
+# and T3 (100) last.
+JOB_OOM = 500
 MACHINE_OOM = 450
+FIRST_OOM = 300
 # The share of a busy CPU a machine gets, against 100 for T3. It is the same for all jobs together.
 MACHINE_CPU = 50
+FIRST_CPU = 100
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
 
@@ -184,6 +194,96 @@ def note(j, text):
         log.seek(max(0, log.tell() - len(line)))
         if log.read() != line:
             log.write(line)
+
+
+class Order:
+    """The levels in the settings file. Without a usable file, all jobs are on one level."""
+
+    def __init__(self):
+        self.stamp = self.problem = None
+        self.levels = []
+        self.turn = TURN * 60
+        self.refresh()
+
+    def refresh(self):
+        """Read the file if it changed. Returns whether it did."""
+        try:
+            s = ORDER.stat()
+            stamp = (s.st_mtime_ns, s.st_size, s.st_ino)
+        except OSError as e:
+            stamp = str(e)
+        if stamp == self.stamp:
+            return False
+        self.stamp = stamp
+        self.levels, self.turn, self.problem = [], TURN * 60, None
+        try:
+            self.levels, self.turn = levels(json.loads(ORDER.read_text()))
+        except (OSError, ValueError, RecursionError) as e:
+            self.problem = f"{ORDER} can't be used, so no project goes first: {e}"
+        return True
+
+    def level(self, j):
+        """The place of the first level that this job belongs to, counted from 0."""
+        found = (n for n, level in enumerate(self.levels) if belongs(level, j))
+        return next(found, len(self.levels))
+
+    def name(self, j):
+        n = self.level(j)
+        return self.levels[n]["name"] if n < len(self.levels) else "no listed project"
+
+    def first(self, j):
+        return bool(self.levels) and self.level(j) == 0
+
+    def due(self, j):
+        """Whether a job of a lower level has waited so long that it gets the next turn."""
+        waited = time.time() - j["added"] >= self.turn
+        return bool(self.levels) and waited and not self.first(j)
+
+    def line(self, rows):
+        """The queued jobs in the order in which they get their turn."""
+        queued = [j for j in rows if j["state"] == "queued"]
+        return sorted(queued, key=lambda j: (0.5 if self.due(j) else self.level(j), j["id"]))
+
+    def __str__(self):
+        if self.problem:
+            return self.problem
+        names = [level["name"] for level in self.levels] + ["everything else"]
+        return f"Order: {', '.join(names)}. Others get a turn after {self.turn / 60:g} min"
+
+
+def levels(found):
+    """Check the settings, so a typing mistake shows at once and not as a job in the wrong place."""
+    if not isinstance(found, dict) or found.keys() - {"levels", "turn_after_minutes"}:
+        raise ValueError("it may hold only levels and turn_after_minutes")
+    turn = found.get("turn_after_minutes", TURN)
+    if isinstance(turn, bool) or not isinstance(turn, (int, float)) or not 0 <= turn < math.inf:
+        raise ValueError("turn_after_minutes is not a number of minutes")
+    rows = found.get("levels", [])
+    if not isinstance(rows, list):
+        raise ValueError("levels is not a list")
+    for level in rows:
+        if not isinstance(level, dict) or not isinstance(level.get("name"), str):
+            raise ValueError("a level has no name")
+        if odd := level.keys() - {"name", "folders", "threads", "machines"}:
+            raise ValueError(f"{level['name']} has an unknown field {min(odd)}")
+        for name in level.keys() - {"name"}:
+            values = level[name]
+            if not isinstance(values, list) or not all(v and isinstance(v, str) for v in values):
+                raise ValueError(f"{name} of {level['name']} is not a list of names")
+    return rows, turn * 60
+
+
+def belongs(level, j):
+    """Whether a job is part of a level, by its machine, its T3 thread or its folder."""
+    folder = f"{j.get('cwd', '')}/"
+    return (
+        j.get("machine") in level.get("machines", [])
+        or any(fnmatch.fnmatchcase(j.get("owner", ""), x) for x in level.get("threads", []))
+        or any(folder.startswith(f"{x.rstrip('/')}/") for x in level.get("folders", []))
+    )
+
+
+ORDERED = Order()
 
 
 def pressure(field):
@@ -391,14 +491,15 @@ def size_up(queued, most):
 
 def next_up(rows):
     """The queued job that starts next."""
-    queued = [j for j in rows if j["state"] == "queued"]
+    queued = ORDERED.line(rows)
     return next((j for j in queued if not passed(rows, j)), queued[0] if queued else None)
 
 
 def blocker(rows, j):
     """The job that this one waits for: an earlier one that it may not pass, or itself."""
-    ahead = [r for r in rows if r["state"] == "queued" and r["id"] < j["id"]]
-    ahead = [r for r in ahead if not passed(rows, r)]
+    line = ORDERED.line(rows)
+    places = [r["id"] for r in line]
+    ahead = [r for r in line[: places.index(j["id"])] if not passed(rows, r)]
     return next((r for r in ahead if late(r) or "machine" in j), j)
 
 
@@ -451,7 +552,8 @@ def start(j, cores):
         j["until"] = j["started"] + j["hours"] * 3600
     save(j)
     # If the server itself runs out of memory, a job goes before a machine, T3 or SSH.
-    stop = ["--property=TimeoutStopSec=2", "--property=OOMScoreAdjust=500"]
+    score = FIRST_OOM if ORDERED.first(j) else JOB_OOM
+    stop = ["--property=TimeoutStopSec=2", f"--property=OOMScoreAdjust={score}"]
     if "machine" in j:
         # Runs however the unit ends, so a machine never outlives its reservation.
         stop = [
@@ -555,7 +657,7 @@ def tick(done):
         if j["state"] in HELD:
             with trouble(problems, j):
                 maintain(j)
-    queued = [j for j in rows if j["state"] == "queued"]
+    queued = ORDERED.line(rows)
     if queued:
         # All of them, since the loop below can stop before the last one.
         with trouble(problems):
@@ -611,8 +713,11 @@ def report(problems, last):
 def dispatch():
     done = set()
     last = None
+    print(ORDERED, file=sys.stderr, flush=True)
     while True:
         problems = []
+        if ORDERED.refresh():
+            print(ORDERED, file=sys.stderr, flush=True)
         # Whatever goes wrong, such as a full disk, may be over the next time.
         with trouble(problems):
             if FLAG.exists():
@@ -715,15 +820,16 @@ def sweep():
                 print(f"deleted {name}, stopped since {clock(at)}", flush=True)
 
 
-def give_way(name):
+def give_way(name, first):
     """Make a machine that is about to start lose to T3 and SSH when memory or CPU runs short."""
+    score, share = (FIRST_OOM, FIRST_CPU) if first else (MACHINE_OOM, MACHINE_CPU)
     config = machines()[name]["config"]
     lines = [x for x in config.get("raw.lxc", "").splitlines() if "oom_score_adj" not in x]
-    lines.append(f"lxc.proc.oom_score_adj = {MACHINE_OOM}")
+    lines.append(f"lxc.proc.oom_score_adj = {score}")
     incus("config", "set", name, "raw.lxc=" + "\n".join(lines))
     # Someone may have set a fixed allowance such as 400ms/100ms, which is stricter.
     if "ms" not in config.get("limits.cpu.allowance", ""):
-        incus("config", "set", name, f"limits.cpu.allowance={MACHINE_CPU}%")
+        incus("config", "set", name, f"limits.cpu.allowance={share}%")
 
 
 def run_machine(i):
@@ -738,7 +844,7 @@ def run_machine(i):
     configure(name, j.get("keep"), j.get("disk"))
     pins = ",".join(f"{c}-{c}" for c in j["cores"])
     incus("config", "set", name, f"limits.cpu={pins}", f"limits.memory={j['mem']}")
-    give_way(name)
+    give_way(name, ORDERED.first(j))
     incus("config", "device", "remove", name, "work", check=False)
     incus("start", name)
     deadline = min(time.time() + BOOT, j["until"])
@@ -1174,6 +1280,33 @@ def listing(rows):
     return 1 if DAMAGED else 0
 
 
+def turn(rows, j):
+    """Say why this job is next, if that isn't just because it came first."""
+    earlier = [r for r in rows if r["state"] == "queued" and r["id"] < j["id"]]
+    if ORDERED.due(j):
+        return f". It goes first because it waited over {ORDERED.turn / 60:g} min"
+    if any(ORDERED.level(r) > ORDERED.level(j) for r in earlier):
+        return f". It goes first because {ORDERED.name(j)} is level {ORDERED.level(j) + 1}"
+    return ""
+
+
+def warnings(rows):
+    """Print what keeps boxjobs from working as it should."""
+    if systemctl("is-active", "--quiet", "boxjobs").returncode:
+        print("WARNING: boxjobs.service is not running, so nothing will start")
+    with contextlib.suppress(OSError):
+        for text in PROBLEM.read_text().splitlines():
+            if text not in DAMAGED.values():
+                print(f"WARNING: boxjobs has a problem and keeps trying: {text}")
+    for text in DAMAGED.values():
+        print(f"WARNING: {text}")
+    if ORDERED.problem:
+        print(f"WARNING: {ORDERED.problem}")
+    for name, group in cramped(rows).items():
+        share = stalled(group, "memory")
+        print(f"WARNING: {name} fills its memory limit and is stuck {share:.0f}% of the time")
+
+
 def status(rows):
     cores, mem = remaining(rows)
     queued = sum(j["state"] == "queued" for j in rows)
@@ -1182,7 +1315,7 @@ def status(rows):
     print(f"{running} running, {queued} queued")
     first = next_up(rows)
     if first:
-        print(f"Next: job {first['id']} {reason(rows, first)}")
+        print(f"Next: job {first['id']} {reason(rows, first)}{turn(rows, first)}")
     for j in rows:
         if "code" in j:
             continue
@@ -1198,26 +1331,17 @@ def status(rows):
         if booked(j) < j["mem"]:
             size = f"{j['cpu']} CPU {booked(j) / G:.3g}G, limit {j['mem'] / G:.3g}G"
         who = f"thread {j['owner']}" if j["owner"] else "no thread"
-        print(
-            f"  {j['id']} {kind} {j['name']} | {j['state']} | {size} | {when} | {who} | {j['why']}"
-        )
+        about = [f"{j['id']} {kind} {j['name']}", j["state"], size, when, who, j["why"]]
+        if ORDERED.levels:
+            about.insert(1, f"level {ORDERED.level(j) + 1}, {ORDERED.name(j)}")
+        print(f"  {' | '.join(about)}")
     for name, m in settled().items():
         if not lease(rows, name):
             owner = m["config"].get("user.owner")
             who = f"thread {owner}" if owner else "no thread"
             state = m["status"].lower()
             print(f"  machine {name} | {state}, no reservation | {fate(m)} | {who}")
-    if systemctl("is-active", "--quiet", "boxjobs").returncode:
-        print("WARNING: boxjobs.service is not running, so nothing will start")
-    with contextlib.suppress(OSError):
-        for text in PROBLEM.read_text().splitlines():
-            if text not in DAMAGED.values():
-                print(f"WARNING: boxjobs has a problem and keeps trying: {text}")
-    for text in DAMAGED.values():
-        print(f"WARNING: {text}")
-    for name, group in cramped(rows).items():
-        share = stalled(group, "memory")
-        print(f"WARNING: {name} fills its memory limit and is stuck {share:.0f}% of the time")
+    warnings(rows)
 
 
 def disk():

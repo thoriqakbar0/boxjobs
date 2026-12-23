@@ -1,0 +1,7 @@
+{
+  "turn_after_minutes": 30,
+  "levels": [
+    {"name": "Shop", "folders": ["/root/work/shop"], "machines": ["shop-api"]},
+    {"name": "Blog", "threads": ["1f0c7a52-0000-4000-8000-000000000000", "*fleet-blog-*"]}
+  ]
+}

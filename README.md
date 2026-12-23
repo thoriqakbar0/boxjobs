@@ -18,7 +18,9 @@ Jobs run as root with full access to the server. This shares resources between t
 
 ### Python or Rust
 
-boxjobs comes as a Python program and as a Rust program. Both have the same commands and use the same saved files. Python runs unless you choose otherwise.
+boxjobs comes as a Python program and as a Rust program. Both use the same saved files. Python runs unless you choose otherwise.
+
+**The Rust version is behind, so stay on Python for now.** It has no project order, no `--hours` for jobs and no 10-minute rule. A full disk or a damaged job file can still stop its queue for good, and its machines are not stopped before T3. `boxjobs-use rust` warns about this. `verify_switch.py` fails until both do the same again.
 
 To add the Rust version, install Rust 1.89 or newer and [cargo-gc](https://github.com/leostera/cargo-gc), then:
 
@@ -54,6 +56,8 @@ boxjobs cancel "$id"
 Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why.
 
 Jobs start in order. While the first one waits for room, later jobs that fit may start before it, until it has waited 10 minutes. After that nothing passes it, so a large job is never starved by small ones. Machines never pass a waiting job. A job that needs more memory than would be free with nothing running is always passed, once that has been so for a minute.
+
+Projects can have an order, see [Which project goes first](#which-project-goes-first).
 
 A job is stopped after 2 hours, with exit code 124 and a line in its log. Give a longer one `--hours 5`.
 
@@ -116,6 +120,17 @@ A job counts for what its command is expected to need, or for what it really nee
 
 If boxjobs can't do its work, for example because the disk is full, it keeps trying and carries on by itself afterwards. `boxjobs status` and `journalctl -u boxjobs` say what is wrong. A damaged job file is left out with a warning, and the other jobs carry on.
 
+## Which project goes first
+
+`/etc/boxjobs.json` lists projects, the most important first. Everything else comes last. [boxjobs.example.json](boxjobs.example.json) shows the form. A job belongs to the first project that has its machine name, its folder or its T3 thread. `*` in a thread stands for any text, which helps with delegated threads. Jobs can't choose or raise their level, and `--why` doesn't count.
+
+- Queued work of a higher project starts first. Running work is never stopped for it.
+- Within a project the 10-minute rule above applies.
+- Work outside the first project that has waited 30 minutes goes before everything but the first project, and later work can't take its room. `turn_after_minutes` changes that.
+- When memory runs out, jobs and machines of the first project are stopped after the others, but before T3. Its machines get as much of a busy CPU as T3. Machines take this over at their next start.
+
+Changes apply at once, also to jobs already waiting, and the service log shows them. If the file is missing or wrong, jobs start in plain order and `boxjobs status` warns about it. `boxjobs status` shows each job's level and why the next one is next.
+
 ## Verify
 
 `cargo gc test` checks how the Rust version reads the command line and saved files. The rest need the server, with an idle queue:
@@ -123,12 +138,13 @@ If boxjobs can't do its work, for example because the disk is full, it keeps try
 ```sh
 python3 verify.py
 python3 verify_trouble.py    # only in a separate machine, see below
+python3 verify_order.py
 python3 verify_machines.py
 python3 verify_disk.py
 python3 verify_switch.py
 ```
 
-The first covers the queue and takes about a minute and a half. The second fills a small disk, damages saved files and lets a job hang. It hides the saved jobs for a few seconds, so never run it on a server in use. The third creates and deletes machines named `vtest-a` and `vtest-b`. The fourth does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup. The last one needs both versions installed. It switches between them while a job runs, another waits and a machine named `vtest-switch` is up.
+The first covers the queue and takes about a minute and a half. The second fills a small disk, damages saved files and lets a job hang. It hides the saved jobs for a few seconds, so never run it on a server in use. The third replaces `/etc/boxjobs.json` while it runs. The fourth creates and deletes machines named `vtest-a` and `vtest-b`. The fifth does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup. The last one needs both versions installed. It switches between them while a job runs, another waits and a machine named `vtest-switch` is up.
 
 All but the last test the version in use, so run them once with each.
 
