@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import subprocess as sp
 import time
 from pathlib import Path
@@ -164,6 +165,71 @@ assert 2 <= j["ended"] - j["started"] < 10 and set(j["busy"]) == {"memory", "io"
 assert all(0 <= v <= 101 for v in j["busy"].values()) and "stalled" not in j, j
 assert j["key"] == job(two)["key"] != job(e)["key"] and "argv" not in j, j
 ok("finished jobs keep what they used, under a key for the command")
+
+work = "x = bytearray(700 << 20)\nimport time\ntime.sleep(2)  # " + str(time.time())
+hold = submit(pool, "sleep", "60")
+new = sp.Popen(["boxjobs", "run", "--", "python3", "-c", work], **pipes)
+new.stderr.readline()
+new.terminate()
+new.wait(10)
+unseen = job(int(hold) + 1)
+assert unseen["mem"] == 6 << 30 and "expect" not in unseen, unseen
+cli("cancel", hold)
+cli("wait", hold, code=130)
+
+i = submit(1, "python3", "-c", work, mem="1G")
+expect(i, "running")
+time.sleep(1.5)
+sp.run(["systemctl", "restart", "boxjobs"], check=True)
+cli("wait", i)
+assert 700 << 20 <= job(i)["needed"] < 800 << 20, job(i)
+ok("what a job needed is still known after the dispatcher restarts")
+
+cli("run", "--", "python3", "-c", work)
+known = job(int(i) + 1)
+assert (known["expect"], known["mem"]) == (1 << 30, 3 << 30), known
+ok("run learns a size from the first run, with room to grow before it is killed")
+
+# Each has a 3G limit, so without the learned size the second would not fit beside the first.
+both = [submit(1, "python3", "-c", work, mem="3G") for _ in range(2)]
+expect(both[0], "running")
+expect(both[1], "running")
+assert job(both[0])["state"] == "running", job(both[0])
+assert "CPU 1G, limit 3G" in cli("status"), cli("status")
+for i in both:
+    cli("wait", i)
+ok("jobs count for what they are expected to need")
+
+grow = "import sys\nprint(open('/proc/self/oom_score_adj').read())"
+assert cli("logs", (cli("run", "--", "python3", "-c", grow), str(known["id"] + 3))[1]) == "500"
+ok("a job is stopped before the rest of the server when memory runs out")
+
+cache = "dd if=/dev/zero of=/var/tmp/v bs=1M count=600 2>&1; sleep 1; rm /var/tmp/v"
+i = submit(1, "sh", "-c", cache, mem="1G")
+cli("wait", i)
+assert job(i)["peak"] > 500 << 20 and job(i)["needed"] < 200 << 20, job(i)
+ok("cached files don't count as needed")
+
+greedy = "x = b'1' * (600 << 20)  # " + str(time.time())
+i = submit(1, "python3", "-c", greedy, mem="200M")
+cli("wait", i, code=137)
+cli("run", "--", "python3", "-c", greedy)
+assert job(int(i) + 1)["mem"] > 2 << 30, job(int(i) + 1)
+ok("a command killed for memory gets more the next time")
+
+
+def free():
+    return float(re.search(r"free \d+ CPU ([\d.]+)G", cli("status"))[1])
+
+
+before = free()
+i = submit(1, "sh", "-c", "head -c 600M /dev/zero > /dev/shm/verify-left", mem="1G")
+cli("wait", i)
+time.sleep(1)
+after = free()
+Path("/dev/shm/verify-left").unlink()
+assert 0.4 < before - after < 0.8, (before, after)
+ok("files that ended jobs left in memory don't count as free")
 
 left = sp.check_output(["systemctl", "list-units", "--all", "--plain", "--no-legend", "boxjob-*"])
 assert not left.strip(), left

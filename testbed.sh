@@ -19,7 +19,7 @@ start() {
     fi
     mountpoint -q "$bed/pool" || mount -o loop "$bed/pool.img" "$bed/pool"
 
-    reserve() { boxjobs up "$name" --cpu 4 --mem 6G --hours 6 --disk 20G --why "boxjobs test bed"; }
+    reserve() { boxjobs up "$name" --cpu 4 --mem 8G --hours 6 --disk 20G --why "boxjobs test bed"; }
     reserve
     if [ "$(incus config get "$name" security.privileged)" != true ]; then
         # Only real root may turn on btrfs quotas.

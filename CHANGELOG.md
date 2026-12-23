@@ -12,3 +12,6 @@
 - `boxjobs status` now says what the next job is waiting for.
 - Each finished job now keeps its peak memory, CPU time, end time and how busy the server was.
 - Saved files now survive a sudden reset of the server.
+- `boxjobs run` no longer needs sizes. It learns them from earlier runs of the same command in the project.
+- Jobs whose command has run before now count for what they are expected to need, not for their whole limit, so more can run at once.
+- If the server runs out of memory, jobs are stopped before T3 and SSH.

@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -37,6 +38,10 @@ DISKS = {
     "machines": "/var/lib/incus/storage-pools/default",
 }
 SELF = "/usr/local/bin/boxjobs"
+# The limit `run` gives a command it hasn't seen finish.
+UNKNOWN = 6 * G
+# Memory kept free on top of what running jobs are expected to need, in case they grow.
+FLOOR = 2 * G
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
 
@@ -95,6 +100,9 @@ def measure(j, s):
     # systemd says "[not set]" for a job too short to measure.
     if s["MemoryPeak"].isdigit():
         j["peak"] = int(s["MemoryPeak"])
+    if s["Result"] == "oom-kill" and "needed" in j:
+        # It wanted more than it got, so the next run must get more.
+        j["needed"] = max(j["needed"], j["mem"])
     if s["CPUUsageNSec"].isdigit():
         j["cpu_seconds"] = int(s["CPUUsageNSec"]) / 1e9
     before = j.pop("stalled", None)
@@ -129,23 +137,67 @@ def show(j):
     return dict(line.split("=", 1) for line in r.stdout.splitlines())
 
 
-def available():
+def using(j):
+    """Memory a job can't give back. Its cached files don't count, since they fill any limit."""
+    group = Path("/sys/fs/cgroup") / SLICE / unit(j)
+    # The group is gone once the job ends, and not there yet while it starts.
+    with contextlib.suppress(OSError):
+        stat = (group / "memory.stat").read_text()
+        cached = sum(int(n) for n in re.findall(r"^(?:in)?active_file (\d+)", stat, re.M))
+        return max(0, int((group / "memory.current").read_text()) - cached)
+    return 0
+
+
+def learned(rows, key):
+    """Memory to expect from a command, from its last five runs, or None if it is new."""
+    runs = [r for r in rows if r.get("key") == key and "needed" in r and r["code"] in {0, 137}]
+    if not runs:
+        return None
+    most = max(r["needed"] for r in runs[-5:]) * 1.3
+    return max(2, math.ceil(most / (G / 4))) * G // 4
+
+
+def booked(j):
+    """Memory the pool sets aside for a job. `mem` is the limit it is killed at."""
+    if j["state"] in HELD and "expect" in j:
+        return max(j["expect"], using(j))
+    return j.get("expect", j["mem"])
+
+
+def watch(j):
+    """Save the most a job has needed, so a restarted dispatcher still knows."""
+    # Jobs started by an older version were not watched from the start.
+    if "needed" not in j:
+        return
+    now = using(j)
+    if now > j["needed"]:
+        # Rounded up to 64M, so a growing job isn't saved at every look and never looks too small.
+        j["needed"] = -(-now // (G // 16)) * (G // 16)
+        save(j)
+
+
+def available(held):
     """Memory jobs could use if none were running."""
     info = Path("/proc/meminfo").read_text()
     free = int(re.search(r"MemAvailable:\s+(\d+)", info)[1]) * 1024
     groups = Path("/sys/fs/cgroup")
     used = 0
-    for group in [groups / SLICE, *groups.glob("lxc.payload.*")]:
-        with contextlib.suppress(FileNotFoundError):
+    # Shared memory counts only for jobs that run. Files that ended jobs left in /tmp stay in
+    # the slice's own total, and that memory is not coming back.
+    units = [groups / SLICE / unit(j) for j in held]
+    parts = [(groups / SLICE, "anon"), *((u, "shmem") for u in units)]
+    parts += [(g, "anon|shmem") for g in groups.glob("lxc.payload.*")]
+    for group, kinds in parts:
+        with contextlib.suppress(OSError):
             stat = (group / "memory.stat").read_text()
-            used += int(re.search(r"^anon (\d+)", stat, re.M)[1])
-    return free + used - G
+            used += sum(int(n) for n in re.findall(rf"^(?:{kinds}) (\d+)", stat, re.M))
+    return free + used - FLOOR
 
 
 def remaining(rows):
     held = [j for j in rows if j["state"] in HELD]
     taken = {c for j in held for c in j["cores"]}
-    mem = min(RAM, available()) - sum(j["mem"] for j in held)
+    mem = min(RAM, available(held)) - sum(booked(j) for j in held)
     return [c for c in CORES if c not in taken], mem
 
 
@@ -156,8 +208,8 @@ def reason(rows, j):
     short = []
     if first["cpu"] > len(cores):
         short.append(f"{first['cpu']} CPU and {len(cores)} are free")
-    if first["mem"] > mem:
-        short.append(f"{first['mem'] / G:.3g}G and {max(0, mem) / G:.1f}G is free")
+    if booked(first) > mem:
+        short.append(f"{booked(first) / G:.3g}G and {max(0, mem) / G:.1f}G is free")
     needs = f"needs {', and '.join(short)}" if short else "is about to start"
     if first["id"] == j["id"]:
         return needs
@@ -166,8 +218,11 @@ def reason(rows, j):
 
 def start(j, cores):
     j.update(state="starting", cores=cores, started=time.time(), stalled=stalled())
+    if "machine" not in j:
+        j["needed"] = 0
     save(j)
-    stop = ["--property=TimeoutStopSec=2"]
+    # If the server itself runs out of memory, a job goes before T3, SSH or a machine.
+    stop = ["--property=TimeoutStopSec=2", "--property=OOMScoreAdjust=500"]
     if "machine" in j:
         # Runs however the unit ends, so a machine never outlives its reservation.
         stop = [
@@ -215,6 +270,7 @@ def start(j, cores):
 
 
 def maintain(j):
+    watch(j)
     s = show(j)
     gone = s["LoadState"] == "not-found"
     if j["state"] == "cancelling":
@@ -255,7 +311,7 @@ def tick():
     for j in rows:
         if j["state"] == "queued":
             cores, mem = remaining(rows)
-            if j["cpu"] > len(cores) or j["mem"] > mem:
+            if j["cpu"] > len(cores) or booked(j) > mem:
                 return
             start(j, cores[: j["cpu"]])
 
@@ -552,7 +608,7 @@ def memory(value):
 def parser():
     p = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Example: boxjobs run --mem 8G --cpu 8 -- pnpm test",
+        epilog="Example: boxjobs run -- pnpm test",
     )
     sub = p.add_subparsers(dest="action", required=True)
     job_parsers(sub)
@@ -577,8 +633,11 @@ def size_options(q, cpu, mem):
 def job_parsers(sub):
     run = sub.add_parser("run", help="run a command, show its output and return its exit code")
     later = sub.add_parser("submit", help="queue a command and print its ID")
+    run.add_argument("--cpu", type=int, default=4, help="CPU cores (default 4)")
+    run.add_argument("--mem", type=memory, help="memory limit (default: chosen from earlier runs)")
+    run.add_argument("--why", default="", help="what it is for, shown to other agents")
+    size_options(later, 1, 1)
     for q in (run, later):
-        size_options(q, 1, 1)
         q.add_argument("argv", nargs=argparse.REMAINDER, help="-- command [args ...]")
 
     sub.add_parser("wait", help="return job exit code").add_argument("id", type=int)
@@ -645,7 +704,12 @@ def enqueue(a, rows, p):
     argv = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
     if not argv or not argv[0]:
         p.error("give a command after --")
-    return add(a, rows, p, argv, Path(argv[0]).name, {"key": same_work(argv)})
+    key = same_work(argv)
+    expect = learned([r for r in rows if "code" in r], key)
+    if a.mem is None:
+        a.mem = min(max(2 * expect, expect + 2 * G) if expect else UNKNOWN, RAM)
+    size = {"expect": min(expect, a.mem)} if expect else {}
+    return add(a, rows, p, argv, Path(argv[0]).name, {"key": key, **size})
 
 
 def tell(text):
@@ -658,8 +722,8 @@ def used(j):
         return f"job {j['id']} {j['state']}"
     seconds = j["ended"] - j["started"]
     text = f"job {j['id']} {j['state']} in {seconds:.0f}s"
-    if "peak" in j:
-        text += f", used {j['peak'] / G:.1f}G of {j['mem'] / G:.3g}G"
+    if "needed" in j:
+        text += f", needed {j['needed'] / G:.1f}G of {j['mem'] / G:.3g}G"
     if "cpu_seconds" in j:
         text += f" and {j['cpu_seconds'] / max(seconds, 1):.1f} of {j['cpu']} CPU"
     return text
@@ -742,6 +806,8 @@ def status(rows):
         kind = "machine" if "machine" in j else "job"
         when = f"until {clock(j['until'])}" if "until" in j else f"since {clock(j['added'])}"
         size = f"{j['cpu']} CPU {j['mem'] / G:.3g}G"
+        if booked(j) < j["mem"]:
+            size = f"{j['cpu']} CPU {booked(j) / G:.3g}G, limit {j['mem'] / G:.3g}G"
         who = f"thread {j['owner']}" if j["owner"] else "no thread"
         print(
             f"  {j['id']} {kind} {j['name']} | {j['state']} | {size} | {when} | {who} | {j['why']}"
