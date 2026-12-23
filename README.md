@@ -1,8 +1,12 @@
 # boxjobs
 
-Ask a 40-core server how many cores it has, and it tells every coding agent on it the same thing: 40. Each agent then starts its build as if it were alone.
+**Run ten coding agents on one server without them fighting over it.**
 
-`boxjobs` gives each command its own share instead:
+Every agent thinks it has the whole server, so they all build at once and the server chokes. boxjobs gives each job its own CPU cores and a memory limit, and lines up the rest. When memory runs out, jobs are the first to go, not your agents.
+
+Put `boxjobs run --` in front of a command. That's it.
+
+On a 40-core server, the difference looks like this:
 
 ```console
 $ nproc
