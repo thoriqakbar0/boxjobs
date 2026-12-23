@@ -99,20 +99,56 @@ cli("submit", "--cpu", str(pool + 1), "--", "true", code=2)
 cli("submit", "--mem", "900G", "--", "true", code=2)
 ok("requests larger than the pool are refused")
 
-total, unused = re.search(r"^Pool \d+ CPU (\d+)G \| free \d+ CPU ([\d.]+)G", cli("status")).groups()
-if float(unused) < int(total):
-    large = submit(1, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
-    cli("wait", submit(1, "true"))
-    assert job(large)["state"] == "queued", job(large)
+# Stand-in figures for free memory, since the real ones move.
+total = int(re.search(r"^Pool \d+ CPU (\d+)G", cli("status"))[1])
+figures = Path(tempfile.mkdtemp()) / "meminfo"
+real = Path("/proc/meminfo").read_text()
+
+
+def free_memory(gigabytes):
+    line = f"MemAvailable: {gigabytes << 20:>12} kB"
+    text = re.sub(r"^MemAvailable:.*", line, real, flags=re.M)
+    # One write of the same length, so the dispatcher never reads half a file.
+    with figures.open("r+" if figures.exists() else "w") as out:
+        out.write(text)
+
+
+free_memory(8)
+sp.run(["mount", "--bind", str(figures), "/proc/meminfo"], check=True)
+try:
+    ran = submit(1, "sleep", "60")
+    expect(ran, "running")
+    large = submit(pool, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
+    small = submit(1, "true")
+    time.sleep(1)
+    assert job(small)["state"] == "queued", job(small)
     line = f"Next: job {large} needs {total}G, but only "
     assert line in cli("status"), cli("status")
-    cli("cancel", large)
-    ok("a job that needs more than the server can free lets others pass")
-else:
-    print("SKIP the whole pool is free, so no job is too large for it", flush=True)
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waited = job(large)
+        waited["oversized"] -= 61
+        (root / f"{large}.json").write_text(json.dumps(waited))
+    cli("wait", small)
+    ok("others pass a job that has been too large for the server for a minute")
+
+    free_memory(total + 8)
+    time.sleep(1)
+    free_memory(8)
+    small = submit(1, "true")
+    time.sleep(1)
+    assert job(small)["state"] == "queued", job(small)
+    free_memory(total + 8)
+    cli("cancel", ran)
+    cli("wait", large)
+    cli("wait", small)
+    ok("a short dip in free memory doesn't let others pass, and the large job starts first")
+finally:
+    sp.run(["umount", "/proc/meminfo"], check=True)
+    shutil.rmtree(figures.parent)
 
 # The child needs a second to shut down, so the restart comes before the job is finished.
-slow = "(trap 'sleep 1; exit 0' TERM; while :; do sleep 0.1; done) & sleep 1; exit 6"
+slow = "(trap 'sleep 1; exit 0' TERM; while :; do sleep 0.1; done) & sleep 1; exit 0"
 i = submit(1, "sh", "-c", slow)
 show = ["systemctl", "show", f"boxjob-{i}", "--property=ActiveState", "--value"]
 for _ in range(300):
@@ -122,7 +158,7 @@ for _ in range(300):
 else:
     raise AssertionError("never saw the job being cleaned up")
 sp.run(["systemctl", "restart", "boxjobs"], check=True)
-cli("wait", i, code=6)
+cli("wait", i)
 ok("a job keeps its result when the dispatcher restarts while finishing it")
 r = sp.run(
     ["boxjobs", "run", "--mem", "300M", "--", "sh", "-c", "echo ID; echo bad >&2; exit 9"],

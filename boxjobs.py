@@ -51,6 +51,8 @@ HOLD = 600
 KINDS = {"browser": 3}
 # A machine that has no address after this many seconds has failed to start.
 BOOT = 180
+# Others pass a job once it has needed more than the server can free for this many seconds.
+PATIENCE = 60
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
 
@@ -235,7 +237,18 @@ def oversized(rows, j):
 
 def passed(rows, j):
     """Whether later jobs may go first, because this one can't start whatever they do."""
-    return crowded(rows, j) or oversized(rows, j) is not None
+    return crowded(rows, j) or time.time() - j.get("oversized", time.time()) > PATIENCE
+
+
+def size_up(rows, j):
+    """Note since when a job is too large. Free memory moves, so a short dip must not count."""
+    fits = oversized(rows, j) is None
+    if fits == ("oversized" in j):
+        if fits:
+            del j["oversized"]
+        else:
+            j["oversized"] = time.time()
+        save(j)
 
 
 def next_up(rows):
@@ -386,7 +399,10 @@ def tick():
             maintain(j)
     # Strictly first in, first out, so a large job is never starved by small ones.
     for j in rows:
-        if j["state"] == "queued" and not passed(rows, j):
+        if j["state"] != "queued":
+            continue
+        size_up(rows, j)
+        if not passed(rows, j):
             cores, mem = remaining(rows)
             if j["cpu"] > len(cores) or booked(j) > mem or hold(rows, j):
                 return
