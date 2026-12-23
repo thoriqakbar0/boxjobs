@@ -1,0 +1,33 @@
+#!/bin/bash
+# Shows or chooses which version of boxjobs runs: boxjobs-use [python|rust]
+# Queued and running jobs, machines and ports carry over, because both use the same files.
+set -euo pipefail
+lib=/usr/local/lib/boxjobs
+link=/usr/local/bin/boxjobs
+case "${1-}" in
+"")
+    case "$(readlink $link)" in */boxjobs-rust) echo rust ;; *) echo python ;; esac
+    exit
+    ;;
+python) program=$lib/boxjobs.py ;;
+rust) program=$lib/boxjobs-rust ;;
+*) sed -n '2s/^# *//p' "$0" >&2; exit 2 ;;
+esac
+if [ ! -x "$program" ]; then
+    echo "The $1 version is not installed. Run \`cargo gc build --release\` and install.sh in a checkout." >&2
+    exit 1
+fi
+# It must be able to read every saved job, or nothing would run after the switch.
+if ! "$program" list >/dev/null; then
+    echo "The $1 version can't read the saved jobs, so nothing was changed." >&2
+    exit 1
+fi
+# Holding the queue means the dispatcher is never stopped halfway through a step.
+exec 9>>/root/.local/state/boxjobs/lock
+flock 9
+trap 'systemctl start boxjobs' EXIT
+systemctl stop boxjobs
+# A rename, because jobs and machines that are running can call it at any time.
+ln -sfn "$program" $link.new
+mv -T $link.new $link
+echo "boxjobs now runs the $1 version"

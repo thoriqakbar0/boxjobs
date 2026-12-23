@@ -2,7 +2,7 @@
 # Tests boxjobs in its own machine, away from the queue on this server.
 #   testbed.sh up             create or start the machine, with Incus and btrfs inside it
 #   testbed.sh install DIR    copy a checkout into it and run that checkout's install.sh
-#   testbed.sh verify [NAME]  run verify, verify_machines and verify_disk, or only the named ones
+#   testbed.sh verify [NAME]  run every verify script, or only the named ones
 #   testbed.sh rm             delete the machine and everything `up` made on the server
 set -euo pipefail
 name=boxjobs-bed
@@ -87,7 +87,10 @@ install)
     ;;
 verify)
     shift
-    [ $# -gt 0 ] || set -- verify verify_machines verify_disk
+    if [ $# -eq 0 ]; then
+        set -- verify verify_machines verify_disk
+        if within test -e /usr/local/lib/boxjobs/boxjobs-rust; then set -- "$@" verify_switch; fi
+    fi
     # The timer could delete an old test machine before verify_disk.py checks its own sweep.
     within systemctl stop boxjobs-sweep.timer
     # verify_disk runs the cleanup itself and fails if the timer deletes its old machine first.

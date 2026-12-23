@@ -3,6 +3,18 @@
 set -euo pipefail
 exec </dev/null
 here=$(cd "$(dirname "$0")" && pwd)
+lib=/usr/local/lib/boxjobs
+link=/usr/local/bin/boxjobs
+rust=$here/target/release/boxjobs
+# An old build must not end up beside newer Python code.
+if [ ! -x "$rust" ] || [ -n "$(find "$here"/{src,Cargo.toml,Cargo.lock} \
+    -type f ! -name 'cli-cases.*' -newer "$rust" -print -quit)" ]; then
+    if [[ $(readlink $link || true) == */boxjobs-rust ]]; then
+        echo "The Rust version is in use. Run \`cargo gc build --release\` first, or \`boxjobs-use python\`." >&2
+        exit 1
+    fi
+    rust=
+fi
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 apt-get install -y -q --no-install-recommends \
     incus-base incus-client btrfs-progs dnsmasq-base lxcfs uidmap
@@ -34,15 +46,21 @@ if command -v ufw >/dev/null; then
     ufw route allow in on incusbr0 out on "$out" comment 'incus internet'
 fi
 
-install -d /usr/local/lib/boxjobs
-install -m 755 "$here"/{boxjobs.py,build-base.sh} /usr/local/lib/boxjobs/
-install -m 644 "$here"/{verify.py,verify_machines.py,verify_disk.py} /usr/local/lib/boxjobs/
+# Renamed into place, because jobs and machines that are running can call it at any time.
+place() { install -m 755 "$1" "$2.new" && mv -T "$2.new" "$2"; }
+install -d $lib
+install -m 755 "$here"/build-base.sh $lib/
+install -m 644 "$here"/verify{,_machines,_disk,_switch}.py $lib/
+place "$here/boxjobs.py" $lib/boxjobs.py
+place "$here/boxjobs-use" /usr/local/bin/boxjobs-use
+if [ -n "$rust" ]; then place "$rust" $lib/boxjobs-rust; else rm -f $lib/boxjobs-rust; fi
 install -m 644 "$here"/{boxjobs.service,boxjobs.slice,boxjobs-sweep.service,boxjobs-sweep.timer} /etc/systemd/system/
-ln -sfn /usr/local/lib/boxjobs/boxjobs.py /usr/local/bin/boxjobs
+# Python runs unless `boxjobs-use rust` was chosen.
+[ -e $link ] || ln -sfn $lib/boxjobs.py $link
 systemctl daemon-reload
 systemctl enable boxjobs
 # Running jobs are separate units, so restarting the dispatcher leaves them alone.
 systemctl restart boxjobs
 systemctl enable --now boxjobs-sweep.timer
-incus image info base >/dev/null 2>&1 || /usr/local/lib/boxjobs/build-base.sh
+incus image info base >/dev/null 2>&1 || $lib/build-base.sh
 boxjobs status

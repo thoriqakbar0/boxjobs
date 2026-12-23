@@ -24,3 +24,4 @@
 - A machine that gets no network address within 3 minutes now fails instead of holding its CPU and memory.
 - A job that needs more memory than the server can free now lets others pass, and `boxjobs status` says so.
 - The dispatcher no longer rereads every finished job four times a second, which took about a quarter of a CPU core.
+- Added a Rust version with the same commands and files. `boxjobs-use rust` switches to it and `boxjobs-use python` switches back, with work still running. Python stays the default.
