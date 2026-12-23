@@ -116,3 +116,13 @@ To run them without touching the live queue, use a separate machine on a server 
 ```
 
 This machine is privileged, so only run code in it that you would run as root on the server.
+
+## Contributing
+
+Bug reports and pull requests are welcome. For a bug, give a small example, your Ubuntu version and the output of `boxjobs status`, without private data. For a change, run the verify scripts in the test machine and say what passed.
+
+boxjobs runs as root, so please report security problems in private through [GitHub](https://github.com/thoriqakbar0/boxjobs/security/advisories/new).
+
+## License
+
+[MIT](LICENSE)
