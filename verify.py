@@ -384,6 +384,47 @@ for i in browsers[1:]:
     cli("wait", i, code=130)
 ok("three browser jobs run at once, and other jobs pass the ones that wait")
 
+
+def processor_time():
+    """Seconds of CPU the dispatcher itself has used."""
+    pid = sp.check_output(["systemctl", "show", "boxjobs", "-P", "MainPID"], text=True).strip()
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+ran = submit(1, "sleep", "60")
+expect(ran, "running")
+finished = json.dumps({**job(browsers[0]), "why": "x" * 200})
+extra = [root / f"{int(ran) + n}.json" for n in range(1, 2001)]
+try:
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for path in extra:
+            path.write_text(json.dumps(json.loads(finished) | {"id": int(path.stem)}))
+    time.sleep(2)
+    before = processor_time()
+    time.sleep(5)
+    share = (processor_time() - before) / 5
+finally:
+    for path in extra:
+        path.unlink(missing_ok=True)
+assert share < 0.1, share
+ok(f"with 2,000 finished jobs saved, the dispatcher uses {share:.0%} of a core")
+
+time.sleep(1)
+again = submit(1, "true")
+assert int(again) == int(ran) + 1, (ran, again)
+cli("wait", again)
+cli("cancel", ran)
+cli("wait", ran, code=130)
+while (root / "active").exists():
+    time.sleep(0.1)
+time.sleep(0.5)
+(root / f"{again}.json").unlink()
+assert submit(1, "true") == again
+cli("wait", again)
+ok("a job starts even if a deleted one had its number")
+
 left = sp.check_output(["systemctl", "list-units", "--all", "--plain", "--no-legend", "boxjob-*"])
 assert not left.strip(), left
 ok("no job units left behind")
