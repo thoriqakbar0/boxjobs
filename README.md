@@ -35,7 +35,7 @@ boxjobs wait "$id"
 boxjobs cancel "$id"
 ```
 
-Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why. Jobs start strictly in order, so a large job is never starved by small ones.
+Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why. Jobs start strictly in order, so a large job is never starved by small ones. The exception is a job that needs more memory than would be free with nothing running. Others pass it once that has been so for a minute.
 
 New jobs also wait while the server is overloaded, which means every task was stuck on memory for 2% of the last minute, or on disk for 10%. If no job is running, the first in line still starts, but at least a minute after the last machine did. Otherwise it goes after 10 minutes anyway. Running jobs are left alone.
 
@@ -58,7 +58,7 @@ boxjobs down my-app          # stop, keep the files for 3 days
 boxjobs rm my-app            # delete
 ```
 
-Each machine has its own files, processes and address, so any port works inside it. A machine holds its CPU and memory until its lease ends. Then it stops. Machines are containers that share the server's kernel, not full virtual machines. They don't restart after a reboot. Run `boxjobs up` again.
+Each machine has its own files, processes and address, so any port works inside it. A lease starts when the machine does. The machine holds its CPU and memory until the lease ends. Then it stops. Machines are containers that share the server's kernel, not full virtual machines. They don't restart after a reboot. Run `boxjobs up` again.
 
 `expose` listens on `127.0.0.1` only.
 

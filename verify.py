@@ -99,6 +99,70 @@ cli("submit", "--cpu", str(pool + 1), "--", "true", code=2)
 cli("submit", "--mem", "900G", "--", "true", code=2)
 ok("requests larger than the pool are refused")
 
+# Stand-in figures for free memory, since the real ones move.
+total = int(re.search(r"^Pool \d+ CPU (\d+)G", cli("status"))[1])
+figures = Path(tempfile.mkdtemp()) / "meminfo"
+real = Path("/proc/meminfo").read_text()
+
+
+def free_memory(gigabytes):
+    line = f"MemAvailable: {gigabytes << 20:>12} kB"
+    text = re.sub(r"^MemAvailable:.*", line, real, flags=re.M)
+    # One write of the same length, so the dispatcher never reads half a file.
+    with figures.open("r+" if figures.exists() else "w") as out:
+        out.write(text)
+
+
+free_memory(8)
+sp.run(["mount", "--bind", str(figures), "/proc/meminfo"], check=True)
+try:
+    ran = submit(1, "sleep", "60")
+    expect(ran, "running")
+    large = submit(pool, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
+    other = submit(pool, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
+    small = submit(1, "true")
+    time.sleep(1)
+    assert job(small)["state"] == "queued", job(small)
+    line = f"Next: job {large} needs {total}G, but only "
+    assert line in cli("status"), cli("status")
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for i in (large, other):
+            waited = job(i)
+            waited["oversized"] -= 61
+            (root / f"{i}.json").write_text(json.dumps(waited))
+    cli("wait", small)
+    ok("others pass jobs that have been too large for a minute, counted for all at once")
+
+    free_memory(total + 8)
+    time.sleep(1)
+    free_memory(8)
+    small = submit(1, "true")
+    time.sleep(1)
+    assert job(small)["state"] == "queued", job(small)
+    free_memory(total + 8)
+    cli("cancel", ran)
+    cli("wait", large)
+    cli("wait", other)
+    cli("wait", small)
+    ok("a short dip in free memory doesn't let others pass, and the large job starts first")
+finally:
+    sp.run(["umount", "/proc/meminfo"], check=True)
+    shutil.rmtree(figures.parent)
+
+# The child needs a second to shut down, so the restart comes before the job is finished.
+slow = "(trap 'sleep 1; exit 0' TERM; while :; do sleep 0.1; done) & sleep 1; exit 0"
+i = submit(1, "sh", "-c", slow)
+show = ["systemctl", "show", f"boxjob-{i}", "--property=ActiveState", "--value"]
+for _ in range(300):
+    if sp.check_output(show, text=True).strip() == "deactivating":
+        break
+    time.sleep(0.02)
+else:
+    raise AssertionError("never saw the job being cleaned up")
+sp.run(["systemctl", "restart", "boxjobs"], check=True)
+cli("wait", i)
+ok("a job keeps its result when the dispatcher restarts while finishing it")
 r = sp.run(
     ["boxjobs", "run", "--mem", "300M", "--", "sh", "-c", "echo ID; echo bad >&2; exit 9"],
     capture_output=True,
@@ -114,7 +178,7 @@ hold = submit(pool, "sleep", "60")
 expect(hold, "running")
 behind = submit(pool, "true")
 pipes = {"stdout": sp.PIPE, "stderr": sp.PIPE, "text": True}
-waiting = sp.Popen(["boxjobs", "run", "--", "echo", "never"], **pipes)
+waiting = sp.Popen(["boxjobs", "run", "--mem", "300M", "--", "echo", "never"], **pipes)
 line = waiting.stderr.readline()
 assert f"is behind job {behind} (true), which needs {pool} CPU and 0 are free" in line, line
 assert f"Next: job {behind} needs {pool} CPU" in cli("status")
@@ -124,7 +188,7 @@ last = int(behind) + 1
 cli("wait", str(last), code=130)
 
 # Hold the queue, so both signals arrive while the first one waits to cancel.
-twice = sp.Popen(["boxjobs", "run", "--", "echo", "never"], **pipes)
+twice = sp.Popen(["boxjobs", "run", "--mem", "300M", "--", "echo", "never"], **pipes)
 twice.stderr.readline()
 with (root / "lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -144,7 +208,9 @@ while True:
     except BlockingIOError:
         break
 os.set_blocking(write_end, True)
-stuck = sp.Popen(["boxjobs", "run", "--", "true"], stdout=sp.DEVNULL, stderr=write_end)
+stuck = sp.Popen(
+    ["boxjobs", "run", "--mem", "300M", "--", "true"], stdout=sp.DEVNULL, stderr=write_end
+)
 time.sleep(2)
 cli("list")
 stuck.kill()
@@ -203,7 +269,9 @@ for i in both:
 ok("jobs count for what they are expected to need")
 
 grow = "import sys\nprint(open('/proc/self/oom_score_adj').read())"
-assert cli("logs", (cli("run", "--", "python3", "-c", grow), str(known["id"] + 3))[1]) == "500"
+i = submit(1, "python3", "-c", grow)
+cli("wait", i)
+assert cli("logs", i) == "500"
 ok("a job is stopped before the rest of the server when memory runs out")
 
 cache = "dd if=/dev/zero of=/var/tmp/v bs=1M count=600 2>&1; sleep 1; rm /var/tmp/v"

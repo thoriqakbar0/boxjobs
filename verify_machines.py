@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess as sp
 import tempfile
 import time
@@ -65,7 +66,9 @@ try:
     for m, port in ((A, pa), (B, pb)):
         for _ in range(40):
             try:
-                body = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3).read().decode()
+                body = (
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3).read().decode()
+                )
                 break
             except OSError:
                 time.sleep(0.25)
@@ -96,6 +99,48 @@ try:
         time.sleep(0.25)
     assert state(B) == "Stopped"
     ok("a machine stops by itself when its lease ends")
+
+    # The dispatcher is stopped, so the machine stays halfway through stopping.
+    cli("up", B, "--cpu", "1", "--mem", "1G", thread="thread-b")
+    sp.run(["systemctl", "stop", "boxjobs"], check=True)
+    mine = {**os.environ, "T3CODE_THREAD_ID": "thread-b"}
+    rm = sp.Popen(["boxjobs", "rm", B], env=mine, stderr=sp.PIPE, text=True)
+    while "| cancelling |" not in cli("status"):
+        time.sleep(0.1)
+    assert "is stopping" in cli("renew", B, code=1, thread="thread-b")
+    up = sp.Popen(
+        ["boxjobs", "up", B, "--cpu", "1", "--mem", "1G"], env=mine, stdout=sp.PIPE, text=True
+    )
+    assert "Waiting for" in up.stdout.readline()
+    ok("a machine that is stopping can't be renewed or called ready")
+
+    # `rm` is paused until the machine has been started again.
+    rm.send_signal(signal.SIGSTOP)
+    sp.run(["systemctl", "start", "boxjobs"], check=True)
+    assert f"{B} is ready" in up.communicate(timeout=90)[0]
+    port = cli("expose", B, "3001", thread="thread-b")
+    rm.send_signal(signal.SIGCONT)
+    assert "was started again" in rm.communicate(timeout=30)[1] and rm.returncode == 1
+    assert state(B) == "Running" and f"{B}:3001" in cli("ports") and port in cli("ports")
+    ok("`rm` leaves a machine and its ports alone if it was started again meanwhile")
+    cli("down", B, thread="thread-b")
+
+    # A 30 second lease that waits 35 seconds for room.
+    full = cli("submit", "--cpu", str(os.cpu_count() - 6), "--", "sleep", "35")
+    short = ("up", B, "--cpu", "1", "--mem", "1G", "--hours", "0.0084")
+    late = sp.Popen(["boxjobs", *short], env=mine, stdout=sp.PIPE, text=True)
+    assert "Waiting for room" in late.stdout.readline()
+    assert "for 0.0084h once it starts" in cli("status"), cli("status")
+    cli("wait", full)
+    assert f"{B} is ready" in late.communicate(timeout=60)[0]
+    ok("a lease starts when the machine does, not while it waits for room")
+    cli("down", B, thread="thread-b")
+
+    sp.run(["incus", "config", "device", "add", B, "eth0", "none"], check=True)
+    assert "no network address" in cli(*short, code=1, thread="thread-b")
+    assert state(B) == "Stopped" and f"machine {B} | stopped, no reservation" in cli("status")
+    sp.run(["incus", "config", "device", "remove", B, "eth0"], check=True)
+    ok("a machine that gets no address gives its reservation back")
 
     units = ["systemctl", "list-units", "--plain", "--no-legend", "boxjob-*"]
     held = sp.check_output(units, text=True).split()[0]
