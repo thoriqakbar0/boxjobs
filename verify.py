@@ -175,7 +175,7 @@ hold = submit(pool, "sleep", "60")
 expect(hold, "running")
 behind = submit(pool, "true")
 pipes = {"stdout": sp.PIPE, "stderr": sp.PIPE, "text": True}
-waiting = sp.Popen(["boxjobs", "run", "--", "echo", "never"], **pipes)
+waiting = sp.Popen(["boxjobs", "run", "--mem", "300M", "--", "echo", "never"], **pipes)
 line = waiting.stderr.readline()
 assert f"is behind job {behind} (true), which needs {pool} CPU and 0 are free" in line, line
 assert f"Next: job {behind} needs {pool} CPU" in cli("status")
@@ -185,7 +185,7 @@ last = int(behind) + 1
 cli("wait", str(last), code=130)
 
 # Hold the queue, so both signals arrive while the first one waits to cancel.
-twice = sp.Popen(["boxjobs", "run", "--", "echo", "never"], **pipes)
+twice = sp.Popen(["boxjobs", "run", "--mem", "300M", "--", "echo", "never"], **pipes)
 twice.stderr.readline()
 with (root / "lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -205,7 +205,9 @@ while True:
     except BlockingIOError:
         break
 os.set_blocking(write_end, True)
-stuck = sp.Popen(["boxjobs", "run", "--", "true"], stdout=sp.DEVNULL, stderr=write_end)
+stuck = sp.Popen(
+    ["boxjobs", "run", "--mem", "300M", "--", "true"], stdout=sp.DEVNULL, stderr=write_end
+)
 time.sleep(2)
 cli("list")
 stuck.kill()
@@ -264,7 +266,9 @@ for i in both:
 ok("jobs count for what they are expected to need")
 
 grow = "import sys\nprint(open('/proc/self/oom_score_adj').read())"
-assert cli("logs", (cli("run", "--", "python3", "-c", grow), str(known["id"] + 3))[1]) == "500"
+i = submit(1, "python3", "-c", grow)
+cli("wait", i)
+assert cli("logs", i) == "500"
 ok("a job is stopped before the rest of the server when memory runs out")
 
 cache = "dd if=/dev/zero of=/var/tmp/v bs=1M count=600 2>&1; sleep 1; rm /var/tmp/v"

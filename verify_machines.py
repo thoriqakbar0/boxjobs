@@ -125,12 +125,12 @@ try:
     ok("`rm` leaves a machine and its ports alone if it was started again meanwhile")
     cli("down", B, thread="thread-b")
 
-    # A 15 second lease that waits 20 seconds for room.
-    full = cli("submit", "--cpu", str(os.cpu_count() - 6), "--", "sleep", "20")
-    short = ("up", B, "--cpu", "1", "--mem", "1G", "--hours", "0.0042")
+    # A 30 second lease that waits 35 seconds for room.
+    full = cli("submit", "--cpu", str(os.cpu_count() - 6), "--", "sleep", "35")
+    short = ("up", B, "--cpu", "1", "--mem", "1G", "--hours", "0.0084")
     late = sp.Popen(["boxjobs", *short], env=mine, stdout=sp.PIPE, text=True)
     assert "Waiting for room" in late.stdout.readline()
-    assert "for 0.0042h once it starts" in cli("status"), cli("status")
+    assert "for 0.0084h once it starts" in cli("status"), cli("status")
     cli("wait", full)
     assert f"{B} is ready" in late.communicate(timeout=60)[0]
     ok("a lease starts when the machine does, not while it waits for room")
