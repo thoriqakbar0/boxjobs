@@ -417,6 +417,12 @@ assert int(again) == int(ran) + 1, (ran, again)
 cli("wait", again)
 cli("cancel", ran)
 cli("wait", ran, code=130)
+while (root / "active").exists():
+    time.sleep(0.1)
+time.sleep(0.5)
+(root / f"{again}.json").unlink()
+assert submit(1, "true") == again
+cli("wait", again)
 ok("a job starts even if a deleted one had its number")
 
 left = sp.check_output(["systemctl", "list-units", "--all", "--plain", "--no-legend", "boxjob-*"])

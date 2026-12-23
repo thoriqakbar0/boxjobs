@@ -85,7 +85,8 @@ def read(i):
 
 
 def saved():
-    return {int(p.stem) for p in ROOT.glob("*.json")}
+    # The dispatcher calls this all the time, and glob() takes ten times as long.
+    return {int(name[:-5]) for name in os.listdir(ROOT) if name.endswith(".json")}
 
 
 def jobs():
@@ -95,7 +96,8 @@ def jobs():
 def unfinished(done):
     """Jobs without an exit code. Adds the finished ones to `done`, so each is read only once."""
     ids = saved()
-    # Forget deleted jobs, or a new job with the same number would never start.
+    # A file deleted by hand frees its number, and a new job with that number must still start.
+    # This misses one deleted and made again between two looks, which no command does.
     done &= ids
     rows = [read(i) for i in sorted(ids - done)]
     done |= {j["id"] for j in rows if "code" in j}
@@ -430,6 +432,9 @@ def dispatch():
         if FLAG.exists():
             with queue():
                 tick(done)
+        else:
+            # Files can be deleted unseen while nothing runs.
+            done.clear()
         time.sleep(0.25)
 
 
