@@ -37,6 +37,10 @@ boxjobs cancel "$id"
 
 Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why. Jobs start strictly in order, so a large job is never starved by small ones.
 
+New jobs also wait while the server is overloaded, which means every task was stuck on memory for 2% of the last minute, or on disk for 10%. One job may always run, and the first in line goes after 10 minutes anyway. Running jobs are left alone.
+
+Mark browser suites with `--kind browser`. At most three of them run at once, and other jobs pass the ones that wait.
+
 Jobs run in the folder you submit from, with your `PATH` and a minimal environment. Pass other variables with `env NAME=value`, and use `sh -c` for pipelines. Arguments are stored until the job ends, and output stays in `~/.local/state/boxjobs`, so keep secrets out of both.
 
 For each finished job, boxjobs also keeps its peak memory (with and without cached files), its CPU time, how long memory and disk stalled the server while it ran, and a hash that identifies the command and project.
@@ -100,7 +104,7 @@ python3 verify_machines.py
 python3 verify_disk.py
 ```
 
-The first covers the queue and takes about 30 seconds. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup.
+The first covers the queue and takes about 2 minutes. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup.
 
 To run them without touching the live queue, use a separate machine on a server that already has boxjobs:
 

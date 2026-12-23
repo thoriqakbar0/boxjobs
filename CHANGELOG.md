@@ -15,3 +15,5 @@
 - `boxjobs run` no longer needs sizes. It learns them from earlier runs of the same command in the project.
 - Jobs whose command has run before now count for what they are expected to need, not for their whole limit, so more can run at once.
 - If the server runs out of memory, jobs are stopped before T3 and SSH.
+- New jobs now wait while the server is stuck on memory or disk, for up to 10 minutes each. `boxjobs status` and `run` say so.
+- Added `--kind browser`, which lets three browser jobs run at once.

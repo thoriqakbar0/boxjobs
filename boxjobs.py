@@ -42,6 +42,13 @@ SELF = "/usr/local/bin/boxjobs"
 UNKNOWN = 6 * G
 # Memory kept free on top of what running jobs are expected to need, in case they grow.
 FLOOR = 2 * G
+# New jobs wait while every task was stuck on one of these for this percent of the last minute.
+# Healthy work reached 0.8 for memory and 6 for disk. Real stalls began at 3.6 and 30.
+BUSY = {"memory": 2, "io": 10}
+# The first job in line goes anyway after this many seconds, so a long stall can't stop the queue.
+HOLD = 600
+# How many jobs of each kind run at once, whatever else is free.
+KINDS = {"browser": 3}
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
 
@@ -82,15 +89,22 @@ def note(j, text):
         log.write(f"boxjobs: {text}\n")
 
 
-def stalled():
-    """Microseconds since boot in which every task was stuck waiting, for each resource."""
-    totals = {}
+def pressure(field):
+    """The kernel's figures for time in which every task was stuck waiting, for each resource."""
+    found = {}
     # Some kernels don't keep these figures.
     with contextlib.suppress(OSError):
-        for kind in ("memory", "io"):
+        for kind in BUSY:
             text = Path(f"/proc/pressure/{kind}").read_text()
-            totals[kind] = int(re.search(r"^full .*total=(\d+)", text, re.M)[1])
-    return totals
+            found[kind] = float(re.search(rf"^full .*{field}=([\d.]+)", text, re.M)[1])
+    return found
+
+
+def overloaded(rows):
+    """What the server is stuck on. Nothing if no job runs, since holding more would not help."""
+    if not any(j["state"] in HELD and "machine" not in j for j in rows):
+        return {}
+    return {k: v for k, v in pressure("avg60").items() if v >= BUSY[k]}
 
 
 def measure(j, s):
@@ -107,7 +121,7 @@ def measure(j, s):
         j["cpu_seconds"] = int(s["CPUUsageNSec"]) / 1e9
     before = j.pop("stalled", None)
     if before:
-        after = stalled()
+        after = pressure("total")
         shared = before.keys() & after.keys()
         j["busy"] = {k: round((after[k] - before[k]) / 1e4 / seconds, 1) for k in sorted(shared)}
 
@@ -201,23 +215,56 @@ def remaining(rows):
     return [c for c in CORES if c not in taken], mem
 
 
+def crowded(rows, j):
+    """Whether as many jobs of this kind run as may run at once."""
+    same = [r for r in rows if r["state"] in HELD and r.get("kind") == j.get("kind")]
+    return "kind" in j and len(same) >= KINDS[j["kind"]]
+
+
+def next_up(rows):
+    """The queued job that starts next. Those waiting for their kind let others pass."""
+    queued = [j for j in rows if j["state"] == "queued"]
+    return next((j for j in queued if not crowded(rows, j)), queued[0] if queued else None)
+
+
 def reason(rows, j):
     """Say in one line why a queued job hasn't started."""
-    first = next(r for r in rows if r["state"] == "queued")
+    if crowded(rows, j):
+        return f"waits until fewer than {KINDS[j['kind']]} {j['kind']} jobs are running"
+    first = next_up(rows)
     cores, mem = remaining(rows)
     short = []
     if first["cpu"] > len(cores):
         short.append(f"{first['cpu']} CPU and {len(cores)} are free")
     if booked(first) > mem:
         short.append(f"{booked(first) / G:.3g}G and {max(0, mem) / G:.1f}G is free")
-    needs = f"needs {', and '.join(short)}" if short else "is about to start"
+    busy = overloaded(rows)
+    needs = "is about to start"
+    if short:
+        needs = f"needs {', and '.join(short)}"
+    elif busy:
+        names = {"memory": "memory", "io": "disk"}
+        stuck = " and ".join(f"{names[k]} {v:.0f}%" for k, v in busy.items())
+        needs = (
+            f"is held for up to {HOLD // 60} min while the server is stuck on {stuck} of the time"
+        )
     if first["id"] == j["id"]:
         return needs
     return f"is behind job {first['id']} ({first['why'] or first['name']}), which {needs}"
 
 
+def hold(rows, j):
+    """Whether a job that fits should still wait because the server is overloaded."""
+    if not overloaded(rows):
+        return False
+    if "held" not in j:
+        j["held"] = time.time()
+        save(j)
+    return time.time() - j["held"] < HOLD
+
+
 def start(j, cores):
-    j.update(state="starting", cores=cores, started=time.time(), stalled=stalled())
+    j.update(state="starting", cores=cores, started=time.time(), stalled=pressure("total"))
     if "machine" not in j:
         j["needed"] = 0
     save(j)
@@ -309,9 +356,9 @@ def tick():
             maintain(j)
     # Strictly first in, first out, so a large job is never starved by small ones.
     for j in rows:
-        if j["state"] == "queued":
+        if j["state"] == "queued" and not crowded(rows, j):
             cores, mem = remaining(rows)
-            if j["cpu"] > len(cores) or booked(j) > mem:
+            if j["cpu"] > len(cores) or booked(j) > mem or hold(rows, j):
                 return
             start(j, cores[: j["cpu"]])
 
@@ -638,6 +685,7 @@ def job_parsers(sub):
     run.add_argument("--why", default="", help="what it is for, shown to other agents")
     size_options(later, 1, 1)
     for q in (run, later):
+        q.add_argument("--kind", choices=KINDS, help="limits how many of these run at once")
         q.add_argument("argv", nargs=argparse.REMAINDER, help="-- command [args ...]")
 
     sub.add_parser("wait", help="return job exit code").add_argument("id", type=int)
@@ -708,8 +756,12 @@ def enqueue(a, rows, p):
     expect = learned([r for r in rows if "code" in r], key)
     if a.mem is None:
         a.mem = min(max(2 * expect, expect + 2 * G) if expect else UNKNOWN, RAM)
-    size = {"expect": min(expect, a.mem)} if expect else {}
-    return add(a, rows, p, argv, Path(argv[0]).name, {"key": key, **size})
+    extra = {"key": key}
+    if expect:
+        extra["expect"] = min(expect, a.mem)
+    if a.kind:
+        extra["kind"] = a.kind
+    return add(a, rows, p, argv, Path(argv[0]).name, extra)
 
 
 def tell(text):
@@ -797,7 +849,7 @@ def status(rows):
     running = sum(j["state"] in HELD for j in rows)
     print(f"Pool {len(CORES)} CPU {RAM / G:g}G | free {len(cores)} CPU {max(0, mem) / G:.1f}G")
     print(f"{running} running, {queued} queued")
-    first = next((j for j in rows if j["state"] == "queued"), None)
+    first = next_up(rows)
     if first:
         print(f"Next: job {first['id']} {reason(rows, first)}")
     for j in rows:
