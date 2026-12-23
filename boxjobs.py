@@ -4,10 +4,12 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess as sp
 import sys
@@ -45,11 +47,18 @@ def queue():
         yield
 
 
+def replace(name, text):
+    """Write a whole file. A sudden reset leaves the old one or the new one, never half of one."""
+    tmp = (ROOT / name).with_suffix(".tmp")
+    with tmp.open("w") as out:
+        out.write(text)
+        out.flush()
+        os.fsync(out.fileno())
+    tmp.replace(ROOT / name)
+
+
 def save(job):
-    path = ROOT / f"{job['id']}.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(job))
-    tmp.replace(path)
+    replace(f"{job['id']}.json", json.dumps(job))
 
 
 def read(i):
@@ -68,6 +77,33 @@ def note(j, text):
         log.write(f"boxjobs: {text}\n")
 
 
+def stalled():
+    """Microseconds since boot in which every task was stuck waiting, for each resource."""
+    totals = {}
+    # Some kernels don't keep these figures.
+    with contextlib.suppress(OSError):
+        for kind in ("memory", "io"):
+            text = Path(f"/proc/pressure/{kind}").read_text()
+            totals[kind] = int(re.search(r"^full .*total=(\d+)", text, re.M)[1])
+    return totals
+
+
+def measure(j, s):
+    """Record what a job used and how busy the server was, to size later jobs."""
+    j["ended"] = time.time()
+    seconds = max(j["ended"] - j["started"], 0.001)
+    # systemd says "[not set]" for a job too short to measure.
+    if s["MemoryPeak"].isdigit():
+        j["peak"] = int(s["MemoryPeak"])
+    if s["CPUUsageNSec"].isdigit():
+        j["cpu_seconds"] = int(s["CPUUsageNSec"]) / 1e9
+    before = j.pop("stalled", None)
+    if before:
+        after = stalled()
+        shared = before.keys() & after.keys()
+        j["busy"] = {k: round((after[k] - before[k]) / 1e4 / seconds, 1) for k in sorted(shared)}
+
+
 def finish(j, state, code):
     j.update(state=state, code=code)
     j.pop("argv", None)
@@ -84,7 +120,9 @@ def systemctl(*args):
 
 
 def show(j):
-    fields = "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus"
+    fields = (
+        "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MemoryPeak,CPUUsageNSec"
+    )
     r = systemctl("show", unit(j), "-p", fields)
     if r.returncode:
         raise RuntimeError(r.stderr)
@@ -111,8 +149,23 @@ def remaining(rows):
     return [c for c in CORES if c not in taken], mem
 
 
+def reason(rows, j):
+    """Say in one line why a queued job hasn't started."""
+    first = next(r for r in rows if r["state"] == "queued")
+    cores, mem = remaining(rows)
+    short = []
+    if first["cpu"] > len(cores):
+        short.append(f"{first['cpu']} CPU and {len(cores)} are free")
+    if first["mem"] > mem:
+        short.append(f"{first['mem'] / G:.3g}G and {max(0, mem) / G:.1f}G is free")
+    needs = f"needs {', and '.join(short)}" if short else "is about to start"
+    if first["id"] == j["id"]:
+        return needs
+    return f"is behind job {first['id']} ({first['why'] or first['name']}), which {needs}"
+
+
 def start(j, cores):
-    j.update(state="starting", cores=cores, started=time.time())
+    j.update(state="starting", cores=cores, started=time.time(), stalled=stalled())
     save(j)
     stop = ["--property=TimeoutStopSec=2"]
     if "machine" in j:
@@ -181,6 +234,7 @@ def maintain(j):
         if s["Result"] == "oom-kill":
             code = 137
             note(j, f"killed for going over its {j['mem'] / G:g}G memory limit")
+        measure(j, s)
         # Stopping also ends anything the command left in the background.
         systemctl("stop", unit(j))
         systemctl("reset-failed", unit(j))
@@ -431,9 +485,7 @@ def load_ports():
 
 
 def save_ports(ports):
-    tmp = ROOT / "ports.tmp"
-    tmp.write_text(json.dumps(ports))
-    tmp.replace(ROOT / "ports")
+    replace("ports", json.dumps(ports))
 
 
 def in_use(port):
@@ -458,6 +510,18 @@ def port_for(key):
 def project():
     here = Path.cwd().resolve()
     return next((d for d in [here, *here.parents] if (d / ".git").exists()), here)
+
+
+def same_work(argv):
+    """A key shared by runs of one command in any worktree of a project. Holds no arguments."""
+    top = project()
+    here = str(Path.cwd().resolve().relative_to(top))
+    repo = str(top)
+    if (top / ".git").is_file():
+        link = (top / ".git").read_text().removeprefix("gitdir:").strip()
+        repo = str((top / link).resolve()).split("/.git/")[0]
+    words = [x.replace(str(top), ".") for x in argv]
+    return hashlib.sha256(json.dumps([repo, here, words]).encode()).hexdigest()[:16]
 
 
 def expose(a):
@@ -488,7 +552,7 @@ def memory(value):
 def parser():
     p = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Example: boxjobs submit --mem 8G --cpu 8 -- pnpm test",
+        epilog="Example: boxjobs run --mem 8G --cpu 8 -- pnpm test",
     )
     sub = p.add_subparsers(dest="action", required=True)
     job_parsers(sub)
@@ -511,9 +575,11 @@ def size_options(q, cpu, mem):
 
 
 def job_parsers(sub):
-    run = sub.add_parser("submit", help="queue a command and print its ID")
-    size_options(run, 1, 1)
-    run.add_argument("argv", nargs=argparse.REMAINDER, help="-- command [args ...]")
+    run = sub.add_parser("run", help="run a command, show its output and return its exit code")
+    later = sub.add_parser("submit", help="queue a command and print its ID")
+    for q in (run, later):
+        size_options(q, 1, 1)
+        q.add_argument("argv", nargs=argparse.REMAINDER, help="-- command [args ...]")
 
     sub.add_parser("wait", help="return job exit code").add_argument("id", type=int)
     sub.add_parser("logs", help="print combined output").add_argument("id", type=int)
@@ -560,7 +626,7 @@ def add(a, rows, p, argv, name, extra):
         "id": i,
         "state": "queued",
         "name": name,
-        "argv": [str(i) if x == "ID" and extra else x for x in argv],
+        "argv": [str(i) if x == "ID" and "machine" in extra else x for x in argv],
         "path": os.environ["PATH"],
         "cwd": os.getcwd(),
         "cpu": a.cpu,
@@ -575,11 +641,83 @@ def add(a, rows, p, argv, name, extra):
     return j
 
 
-def submit(a, rows, p):
+def enqueue(a, rows, p):
     argv = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
     if not argv or not argv[0]:
         p.error("give a command after --")
-    print(add(a, rows, p, argv, Path(argv[0]).name, {})["id"])
+    return add(a, rows, p, argv, Path(argv[0]).name, {"key": same_work(argv)})
+
+
+def tell(text):
+    print(f"boxjobs: {text}", file=sys.stderr, flush=True)
+
+
+def used(j):
+    """What a finished job took, next to what it asked for."""
+    if "ended" not in j:
+        return f"job {j['id']} {j['state']}"
+    seconds = j["ended"] - j["started"]
+    text = f"job {j['id']} {j['state']} in {seconds:.0f}s"
+    if "peak" in j:
+        text += f", used {j['peak'] / G:.1f}G of {j['mem'] / G:.3g}G"
+    if "cpu_seconds" in j:
+        text += f" and {j['cpu_seconds'] / max(seconds, 1):.1f} of {j['cpu']} CPU"
+    return text
+
+
+def follow(i):
+    """Copy a job's output as it appears, and return the finished job."""
+    told = False
+    with (ROOT / f"{i}.log").open("rb") as log:
+        while True:
+            # Read the state first, so the output that follows is complete once it has ended.
+            j = read(i)
+            shutil.copyfileobj(log, sys.stdout.buffer)
+            sys.stdout.buffer.flush()
+            if "code" in j:
+                return j
+            if j["state"] == "queued" and not told and time.time() - j["added"] > 1:
+                why = None
+                with queue():
+                    rows = [r for r in jobs() if "code" not in r]
+                    if any(r["id"] == i and r["state"] == "queued" for r in rows):
+                        why = reason(rows, j)
+                # Printing can block, so it never happens while holding the queue.
+                if why:
+                    tell(f"job {i} is waiting: it {why}")
+                    told = True
+            time.sleep(0.25)
+
+
+def run(a, p):
+    """Submit, wait and show the output, as if the command ran here."""
+    # `nohup` and shell background jobs ignore some of these, and should keep doing so.
+    stops = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
+    stops = [s for s in stops if signal.getsignal(s) != signal.SIG_IGN]
+
+    def stop(number, _):
+        # A second one must not interrupt the cancelling below.
+        for s in stops:
+            signal.signal(s, signal.SIG_IGN)
+        sys.exit(128 + number)
+
+    for s in stops:
+        signal.signal(s, stop)
+    # Held back until the job's ID is known, or nothing could cancel it.
+    signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    with queue():
+        i = enqueue(a, jobs(), p)["id"]
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
+        j = follow(i)
+    finally:
+        # Interrupted, so nobody is left to read the result.
+        with queue():
+            j = read(i)
+            if "code" not in j:
+                cancel(j)
+    tell(used(j))
+    return j["code"]
 
 
 def listing(rows):
@@ -595,6 +733,9 @@ def status(rows):
     running = sum(j["state"] in HELD for j in rows)
     print(f"Pool {len(CORES)} CPU {RAM / G:g}G | free {len(cores)} CPU {max(0, mem) / G:.1f}G")
     print(f"{running} running, {queued} queued")
+    first = next((j for j in rows if j["state"] == "queued"), None)
+    if first:
+        print(f"Next: job {first['id']} {reason(rows, first)}")
     for j in rows:
         if "code" in j:
             continue
@@ -664,6 +805,7 @@ def main():
 
     # These take the queue lock themselves, because they also wait or read slowly.
     unlocked = {
+        "run": lambda: run(a, p),
         "up": lambda: up(a, p),
         "down": lambda: down(a),
         "rm": lambda: down(a),
@@ -677,7 +819,7 @@ def main():
         return unlocked[a.action]()
 
     locked = {
-        "submit": lambda: submit(a, jobs(), p),
+        "submit": lambda: print(enqueue(a, jobs(), p)["id"]),
         "list": lambda: listing(jobs()),
         "status": lambda: status(jobs()),
         "cancel": lambda: cancel_job(a),

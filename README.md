@@ -19,6 +19,14 @@ Jobs run as root with full access to the server. This shares resources between t
 ## Jobs
 
 ```sh
+boxjobs run --cpu 8 --mem 8G --why "unit tests" -- pnpm test
+```
+
+`run` waits for its turn, shows the output as it appears and returns the command's exit code. If it has to wait, it says why. At the end it says what the job used, so you can ask for less next time. Interrupting it cancels the job. These messages go to stderr.
+
+To queue a command and come back later:
+
+```sh
 id=$(boxjobs submit --cpu 8 --mem 8G --why "unit tests" -- pnpm test)
 boxjobs logs "$id"
 boxjobs wait "$id"
@@ -28,6 +36,8 @@ boxjobs cancel "$id"
 Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why. Jobs start strictly in order, so a large job is never starved by small ones.
 
 Jobs run in the folder you submit from, with your `PATH` and a minimal environment. Pass other variables with `env NAME=value`, and use `sh -c` for pipelines. Arguments are stored until the job ends, and output stays in `~/.local/state/boxjobs`, so keep secrets out of both.
+
+For each finished job, boxjobs also keeps its peak memory (which includes files it read), its CPU time, how long memory and disk stalled the server while it ran, and a hash that identifies the command and project.
 
 `wait` returns the command's exit code, 128 plus the signal number, 130 if cancelled, 127 for a missing command, 126 if it couldn't start or 125 if a reboot interrupted it.
 
@@ -86,7 +96,7 @@ python3 verify_machines.py
 python3 verify_disk.py
 ```
 
-The first covers the queue and takes about 20 seconds. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup.
+The first covers the queue and takes about 30 seconds. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup.
 
 To run them without touching the live queue, use a separate machine on a server that already has boxjobs:
 
