@@ -170,8 +170,9 @@ def watch(j):
     if "needed" not in j:
         return
     now = using(j)
-    if now > j["needed"] + G // 16:
-        j["needed"] = now
+    if now > j["needed"]:
+        # Rounded up to 64M, so a growing job isn't saved at every look and never looks too small.
+        j["needed"] = -(-now // (G // 16)) * (G // 16)
         save(j)
 
 
