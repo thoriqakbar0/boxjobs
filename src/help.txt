@@ -1,0 +1,166 @@
+===== boxjobs
+usage: boxjobs [-h]
+               {run,submit,wait,logs,cancel,up,renew,down,rm,expose,port,ports,disk,list,status} ...
+
+Shares this server between agents: queued jobs, small Linux machines and port
+numbers.
+
+positional arguments:
+  {run,submit,wait,logs,cancel,up,renew,down,rm,expose,port,ports,disk,list,status}
+    run                 run a command, show its output and return its exit
+                        code
+    submit              queue a command and print its ID
+    wait                return job exit code
+    logs                print combined output
+    cancel              stop a queued or running job
+    up                  create or restart a machine and wait until it is ready
+    renew               restart a machine's lease from now
+    down                stop a machine, keeping its files 3 days
+    rm                  delete a machine and its files
+    expose              give a machine's port a free port on this server
+    port                print a port reserved for this project folder
+    ports               show reserved ports
+    disk                show free disk space and how much each machine uses
+    list                show job states and exit codes
+    status              show what is free and who holds the rest
+
+options:
+  -h, --help            show this help message and exit
+
+Example: boxjobs run -- pnpm test
+===== run
+usage: boxjobs run [-h] [--cpu CPU] [--mem MEM] [--why WHY] [--kind {browser}]
+                   ...
+
+positional arguments:
+  argv              -- command [args ...]
+
+options:
+  -h, --help        show this help message and exit
+  --cpu CPU         CPU cores (default 4)
+  --mem MEM         memory limit (default: chosen from earlier runs)
+  --why WHY         what it is for, shown to other agents
+  --kind {browser}  limits how many of these run at once
+===== submit
+usage: boxjobs submit [-h] [--cpu CPU] [--mem MEM] [--why WHY]
+                      [--kind {browser}]
+                      ...
+
+positional arguments:
+  argv              -- command [args ...]
+
+options:
+  -h, --help        show this help message and exit
+  --cpu CPU         CPU cores (default 1)
+  --mem MEM         memory limit (default 1G)
+  --why WHY         what it is for, shown to other agents
+  --kind {browser}  limits how many of these run at once
+===== wait
+usage: boxjobs wait [-h] id
+
+positional arguments:
+  id
+
+options:
+  -h, --help  show this help message and exit
+===== logs
+usage: boxjobs logs [-h] id
+
+positional arguments:
+  id
+
+options:
+  -h, --help  show this help message and exit
+===== cancel
+usage: boxjobs cancel [-h] [--force] id
+
+positional arguments:
+  id
+
+options:
+  -h, --help  show this help message and exit
+  --force     cancel another thread's job
+===== up
+usage: boxjobs up [-h] [--cpu CPU] [--mem MEM] [--why WHY] [--mount MOUNT]
+                  [--disk DISK] [--keep] [--hours HOURS] [--force]
+                  name
+
+positional arguments:
+  name
+
+options:
+  -h, --help     show this help message and exit
+  --cpu CPU      CPU cores (default 4)
+  --mem MEM      memory limit (default 4G)
+  --why WHY      what it is for, shown to other agents
+  --mount MOUNT  folder to share with the machine at the same path
+  --disk DISK    disk limit (default 20G for a new machine)
+  --keep         never delete it for being stopped 3 days
+  --hours HOURS  lease length (default 8)
+  --force        act on another thread's machine
+===== renew
+usage: boxjobs renew [-h] [--hours HOURS] [--force] name
+
+positional arguments:
+  name
+
+options:
+  -h, --help     show this help message and exit
+  --hours HOURS  lease length (default 8)
+  --force        act on another thread's machine
+===== down
+usage: boxjobs down [-h] [--force] name
+
+positional arguments:
+  name
+
+options:
+  -h, --help  show this help message and exit
+  --force     act on another thread's machine
+===== rm
+usage: boxjobs rm [-h] [--force] name
+
+positional arguments:
+  name
+
+options:
+  -h, --help  show this help message and exit
+  --force     act on another thread's machine
+===== expose
+usage: boxjobs expose [-h] [--force] name port
+
+positional arguments:
+  name
+  port
+
+options:
+  -h, --help  show this help message and exit
+  --force     act on another thread's machine
+===== port
+usage: boxjobs port [-h] [service]
+
+positional arguments:
+  service     one name per server
+
+options:
+  -h, --help  show this help message and exit
+===== ports
+usage: boxjobs ports [-h]
+
+options:
+  -h, --help  show this help message and exit
+===== disk
+usage: boxjobs disk [-h]
+
+options:
+  -h, --help  show this help message and exit
+===== list
+usage: boxjobs list [-h]
+
+options:
+  -h, --help  show this help message and exit
+===== status
+usage: boxjobs status [-h]
+
+options:
+  -h, --help  show this help message and exit

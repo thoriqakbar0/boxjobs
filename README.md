@@ -16,6 +16,22 @@ This installs Incus, creates a private network (`10.77.0.0/24`) and a 50 GiB sto
 
 Jobs run as root with full access to the server. This shares resources between trusted agents. It is not a security boundary.
 
+### Python or Rust
+
+boxjobs comes as a Python program and as a Rust program. Both have the same commands and use the same saved files. Python runs unless you choose otherwise.
+
+To add the Rust version, install Rust 1.89 or newer and [cargo-gc](https://github.com/leostera/cargo-gc), then:
+
+```sh
+cargo gc build --release
+./install.sh
+boxjobs-use rust           # switch, with work still running
+boxjobs-use python         # switch back
+boxjobs-use                # say which one runs
+```
+
+Queued and running jobs, machines and ports carry over. While Rust is in use, build it again before each `./install.sh`. If you change what boxjobs does, change both versions. After changing a command or option, run `python3 src/cli-cases.py` to update the Rust version's help and tests.
+
 ## Jobs
 
 ```sh
@@ -96,22 +112,25 @@ A job counts for what its command is expected to need, or for what it really nee
 
 ## Verify
 
-On the server, with an idle queue:
+`cargo gc test` checks how the Rust version reads the command line and saved files. The rest need the server, with an idle queue:
 
 ```sh
 python3 verify.py
 python3 verify_machines.py
 python3 verify_disk.py
+python3 verify_switch.py
 ```
 
-The first covers the queue and takes about a minute and a half. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup.
+The first covers the queue and takes about a minute and a half. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup. The last one needs both versions installed. It switches between them while a job runs, another waits and a machine named `vtest-switch` is up.
+
+The first three test the version in use, so run them once with each.
 
 To run them without touching the live queue, use a separate machine on a server that already has boxjobs:
 
 ```sh
 ./testbed.sh up            # a machine with its own Incus, from the live pool: 4 CPU, 8G, 6 hours
 ./testbed.sh install .     # copy this checkout into it and run its install.sh
-./testbed.sh verify        # all three, or name them: verify verify_machines verify_disk
+./testbed.sh verify        # all of them, or name them: verify verify_disk
 ./testbed.sh rm            # delete the machine and its storage
 ```
 

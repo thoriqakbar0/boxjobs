@@ -1,0 +1,16 @@
+[package]
+name = "boxjobs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Shares a Linux server between agents: queued jobs, small Linux machines and port numbers"
+repository = "https://github.com/thoriqakbar0/boxjobs"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+strip = true
