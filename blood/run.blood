@@ -1,0 +1,145 @@
+/// `boxjobs run`: submit, wait and show the output, as if the command ran here.
+namespace boxjobs
+
+/// How much is written at once. A pipe that says it has room takes this much without blocking.
+const PIECE: u64 = 4096
+
+/// Someone wants this command to stop, with this signal.
+@derive(Copy)
+struct Interrupted { signal: i32 }
+
+/// Whether this process was started with a signal ignored. `nohup` and shell background jobs do that.
+fn ignores(signal: std.sys.Signal) -> bool needs { std.sys.Fs } {
+    for line in kernel_file("/proc/self/status").lines() {
+        if !line.starts_with("SigIgn:") { continue }
+        let mask = line[7..].trim().clone()
+        let bits = std.num.parse_u64_radix(mask, 16) ?? 0
+        return (bits >> (signal.number() - 1).to_u64()) & 1 == 1
+    }
+    false
+}
+
+/// Messages go to stderr. A closed one must not end the job.
+fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("boxjobs: $text") }
+
+fn check(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Interrupted, std.sys.IoError } {
+    if std.sys.Signals.try_recv(watcher)? is .Some(signal) { fail Interrupted { signal: signal.number() } }
+}
+
+/// Write to stdout. The reader may be slow or stuck, so this looks for signals before each piece.
+fn show(watcher: std.sys.SignalWatcher, bytes: [u8]) needs {
+    std.sys.Signals, std.sys.Stdio, Posix,
+} fails { Interrupted, std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        check(watcher)?
+        if !writable(1) { continue }
+        let end = std.num.min(at + PIECE, bytes.len())
+        std.sys.Stdio.write_out(bytes[at..end])?
+        at = end
+    }
+}
+
+/// Cancel the job unless it has ended.
+fn abandon(id: u64) needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let j = read(id)?
+    if j.code is .None { j.cancel()? }
+}
+
+/// Cancel the job, and say so if that fails.
+fn give_up(id: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    try { abandon(id)? } catch {
+        Say { .. } => tell("job $id could not be cancelled"),
+        std.sys.IoError { .. } => tell("job $id could not be cancelled"),
+    }
+}
+
+/// What a finished job took, next to what it asked for.
+fn used(j: Job) -> str {
+    let name = "job ${j.id} ${j.state.name()}"
+    let .Some(ended) = j.ended else { return name }
+    let .Some(started) = j.started else { return name }
+    let seconds = ended - started
+    let text = "$name in ${std.text.fmt_f64_fixed_ties_even(seconds, 0)}s"
+    if j.needed is .Some(needed) { text = "$text, needed ${gigs1(needed.to_f64())} of ${gigs(j.mem)}" }
+    if j.cpu_seconds is .Some(cpu) {
+        let cores = std.text.fmt_f64_fixed_ties_even(cpu / std.num.max(seconds, 1.0), 1)
+        text = "$text and $cores of ${j.cpu} CPU"
+    }
+    text
+}
+
+/// Why the job hasn't started, or nothing if it has.
+fn waiting(id: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, Gauges } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let all = jobs()?
+    let rows = [j.clone() for j in all if j.code is .None]
+    for j in rows {
+        if j.id == id && j.state is .Queued { return .Some(reason(rows, j)?) }
+    }
+    .None
+}
+
+/// Copy a job's output as it appears, and return the finished job.
+fn follow(id: u64, watcher: std.sys.SignalWatcher) -> Job needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio, Posix, Gauges,
+} fails { Interrupted, Say, std.sys.IoError } {
+    let told = false
+    let log = std.sys.Fs.open(log_path(id), .Read)?
+    defer std.sys.Fs.close_quiet(move log)
+    loop {
+        check(watcher)?
+        // Read the state first, so the output that follows is complete once it has ended.
+        let j = read(id)?
+        loop {
+            let part = std.bytes.Bytes.new()
+            if std.sys.Fs.read_some(log, mut part)? == 0 { break }
+            show(watcher, part)?
+        }
+        if j.code is .Some(_) { return j }
+        if j.state is .Queued && !told && now() - j.added > 1.0 {
+            // Printing can block, so it never happens while holding the queue.
+            if waiting(id)? is .Some(why) {
+                tell("job $id is waiting: it $why")
+                told = true
+            }
+        }
+        pause()
+    }
+}
+
+fn stop_watching(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    // The process is about to end, so there is nothing left to put back.
+    try { std.sys.Signals.close(move watcher)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn run(a: Args) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, Posix, Gauges,
+} fails { Say, Unfit, std.sys.IoError } {
+    // Held back until the job's number is known, or nothing could cancel it.
+    let all: [std.sys.Signal; 3] = [.Int, .Term, .Hup]
+    let stops = [s for s in all if !ignores(s)]
+    let watcher = std.sys.Signals.open(stops)?
+    defer stop_watching(move watcher)
+    let id = enqueue_now(a)?
+    let j = try { follow(id, watcher)? } catch {
+        Interrupted { signal } => {
+            give_up(id)
+            return 128 + signal.to_u8()
+        },
+        // Nobody is left to read the result.
+        Say { text } => {
+            give_up(id)
+            fail Say { text }
+        },
+        std.sys.IoError { kind, path } => {
+            give_up(id)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    tell(used(j))
+    exit_byte(j.code ?? 1)
+}

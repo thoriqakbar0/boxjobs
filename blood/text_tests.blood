@@ -1,0 +1,44 @@
+/// Text and number formats that the saved files and the output depend on.
+namespace boxjobs
+
+fn json_of(t: Text) -> str { std.json.encode(t) }
+
+test "keeps any bytes through a saved file" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a\"\\\n\x7f é 😀 ")
+    for b in [0xFFu8, 0xED, 0xB2, 0x80] { raw.push_byte(b) }
+    let text = Text.from(raw)
+    // What Python's json.dumps gives for the same argument.
+    let saved = "\"a\\\"\\\\\\n\\u007f \\u00e9 \\ud83d\\ude00 \\udcff\\udced\\udcb2\\udc80\""
+    assert json_of(text) == saved
+    assert std.json.decode<Text>(saved)? == text
+    assert std.json.decode<Text>("\"tab\\t line\\n\"")? == Text.of("tab\t line\n")
+}
+
+test "quotes like repr" {
+    assert quoted(Text.of("env")) == "'env'"
+    assert quoted(Text.of("it's")) == "\"it's\""
+    assert quoted(Text.of("it's \"x\"")) == "'it\\'s \"x\"'"
+    assert quoted(Text.of("a\\\n\t é")) == "'a\\\\\\n\\t é'"
+    assert quoted(Text.from([1, 0x7F, 0xC2, 0xA0, 0xFF])) == "'\\x01\\x7f\\xa0\\udcff'"
+}
+
+test "formats numbers like printf" {
+    assert digits(34.0, 6) == "34"
+    assert digits(0.25, 3) == "0.25"
+    assert digits(0.1953125, 3) == "0.195"
+    assert digits(0.0, 3) == "0"
+    assert digits(1000.0, 3) == "1e+03"
+    assert digits(999.6, 3) == "1e+03"
+    assert digits(9.5367431640625e-7, 3) == "9.54e-07"
+    assert digits(0.0001, 3) == "0.0001"
+}
+
+test "reads and shows times" {
+    assert timestamp("1970-01-01T00:00:00Z")? == 0.0
+    assert timestamp("0001-01-01T00:00:00Z")? == -62_135_596_800.0
+    assert timestamp("2024-02-29T12:00:00.5+07:00")? == 1_709_182_800.5
+    assert (try timestamp("soon")).ok() is .None
+    assert clock(1_709_182_800.0) == "29 Feb 05:00 UTC"
+    assert clock(1_798_761_599.9) == "31 Dec 23:59 UTC"
+}
