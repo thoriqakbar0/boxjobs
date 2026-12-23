@@ -23,3 +23,4 @@
 - A machine's lease now starts when the machine does, not while it waits for room.
 - A machine that gets no network address within 3 minutes now fails instead of holding its CPU and memory.
 - A job that needs more memory than the server can free now lets others pass, and `boxjobs status` says so.
+- The dispatcher no longer rereads every finished job four times a second, which took about a quarter of a CPU core.

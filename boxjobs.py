@@ -84,8 +84,22 @@ def read(i):
         raise SystemExit(f"Unknown job {i}") from None
 
 
+def saved():
+    return {int(p.stem) for p in ROOT.glob("*.json")}
+
+
 def jobs():
-    return [read(i) for i in sorted(int(p.stem) for p in ROOT.glob("*.json"))]
+    return [read(i) for i in sorted(saved())]
+
+
+def unfinished(done):
+    """Jobs without an exit code. Adds the finished ones to `done`, so each is read only once."""
+    ids = saved()
+    # Forget deleted jobs, or a new job with the same number would never start.
+    done &= ids
+    rows = [read(i) for i in sorted(ids - done)]
+    done |= {j["id"] for j in rows if "code" in j}
+    return [j for j in rows if "code" not in j]
 
 
 def note(j, text):
@@ -390,8 +404,8 @@ def maintain(j):
         save(j)
 
 
-def tick():
-    rows = [j for j in jobs() if "code" not in j]
+def tick(done):
+    rows = unfinished(done)
     if not rows:
         FLAG.unlink(missing_ok=True)
     for j in rows:
@@ -411,10 +425,11 @@ def tick():
 
 
 def dispatch():
+    done = set()
     while True:
         if FLAG.exists():
             with queue():
-                tick()
+                tick(done)
         time.sleep(0.25)
 
 
