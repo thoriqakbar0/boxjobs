@@ -102,7 +102,10 @@ def pressure(field):
 
 def overloaded(rows):
     """What the server is stuck on. Nothing if no job runs, since holding more would not help."""
-    if not any(j["state"] in HELD and "machine" not in j for j in rows):
+    # A machine holds its lease for hours, so it counts only until the figures show its effect.
+    recent = time.time() - 60
+    held = [j for j in rows if j["state"] in HELD]
+    if not any("machine" not in j or j["started"] > recent for j in held):
         return {}
     return {k: v for k, v in pressure("avg60").items() if v >= BUSY[k]}
 

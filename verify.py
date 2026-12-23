@@ -279,6 +279,25 @@ try:
     # The last one to end leaves nothing running, so the waiting job goes at once.
     cli("wait", after)
     ok("a stall never holds the only job")
+
+    # A job marked as a machine is enough here, and much faster than starting one.
+    machine = submit(1, "sleep", "60")
+    expect(machine, "running")
+
+    def change(**values):
+        with (root / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (root / f"{machine}.json").write_text(json.dumps(job(machine) | values))
+
+    change(machine="stand-in")
+    after = submit(1, "true")
+    time.sleep(1)
+    assert job(after)["state"] == "queued", job(after)
+    change(started=time.time() - 61)
+    cli("wait", after)
+    cli("cancel", machine)
+    cli("wait", machine, code=130)
+    ok("in a stall machines start a minute apart, and don't hold up jobs for longer")
 finally:
     sp.run(["umount", "/proc/pressure"], check=True)
     shutil.rmtree(figures)
