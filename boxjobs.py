@@ -105,7 +105,7 @@ def overloaded(rows):
     # A machine holds its lease for hours, so it counts only until the figures show its effect.
     recent = time.time() - 60
     held = [j for j in rows if j["state"] in HELD]
-    if not any("machine" not in j or j["started"] > recent for j in held):
+    if not any("machine" not in j or j.get("started", 0) > recent for j in held):
         return {}
     return {k: v for k, v in pressure("avg60").items() if v >= BUSY[k]}
 
