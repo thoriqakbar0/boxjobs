@@ -4,7 +4,9 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess as sp
+import tempfile
 import time
 from pathlib import Path
 
@@ -230,6 +232,89 @@ after = free()
 Path("/dev/shm/verify-left").unlink()
 assert 0.4 < before - after < 0.8, (before, after)
 ok("files that ended jobs left in memory don't count as free")
+
+# Stand-in figures, since real ones would mean overloading the server.
+figures = Path(tempfile.mkdtemp())
+
+
+def pressure(memory, io):
+    for name, value in (("memory", memory), ("io", io)):
+        line = f"avg10=0.00 avg60={value:.2f} avg300=0.00 total=0\n"
+        (figures / name).write_text(f"some {line}full {line}")
+
+
+pressure(0, 9)
+sp.run(["mount", "--bind", str(figures), "/proc/pressure"], check=True)
+try:
+    ran = submit(1, "sleep", "60")
+    expect(ran, "running")
+    second = submit(1, "sleep", "60")
+    expect(second, "running")
+    for memory, io, stuck in ((0, 12, "disk 12%"), (3, 0, "memory 3%")):
+        pressure(memory, io)
+        held = submit(1, "true")
+        time.sleep(1.5)
+        assert job(held)["state"] == "queued", job(held)
+        line = f"Next: job {held} is held for up to 10 min while the server is stuck on {stuck}"
+        assert line in cli("status"), cli("status")
+        pressure(0, 0)
+        cli("wait", held)
+    ok("new jobs wait while memory or disk is stuck, and start when it eases")
+
+    pressure(0, 50)
+    held, after = submit(1, "sleep", "60"), submit(1, "true")
+    time.sleep(1)
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waited = job(held)
+        waited["held"] -= 600
+        (root / f"{held}.json").write_text(json.dumps(waited))
+    expect(held, "running")
+    time.sleep(1)
+    assert job(after)["state"] == "queued", job(after)
+    ok("in a long stall one job goes every 10 minutes")
+
+    for i in (ran, second, held):
+        cli("cancel", i)
+    # The last one to end leaves nothing running, so the waiting job goes at once.
+    cli("wait", after)
+    ok("a stall never holds the only job")
+
+    # A job marked as a machine is enough here, and much faster than starting one.
+    machine = submit(1, "sleep", "60")
+    expect(machine, "running")
+
+    def change(**values):
+        with (root / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (root / f"{machine}.json").write_text(json.dumps(job(machine) | values))
+
+    change(machine="stand-in")
+    after = submit(1, "true")
+    time.sleep(1)
+    assert job(after)["state"] == "queued", job(after)
+    change(started=time.time() - 61)
+    cli("wait", after)
+    cli("cancel", machine)
+    cli("wait", machine, code=130)
+    ok("in a stall machines start a minute apart, and don't hold up jobs for longer")
+finally:
+    sp.run(["umount", "/proc/pressure"], check=True)
+    shutil.rmtree(figures)
+
+web = ["submit", "--mem", "256M", "--kind", "browser", "--"]
+browsers = [cli(*web, "sleep", "60") for _ in range(4)]
+for i in browsers[:3]:
+    expect(i, "running")
+cli("wait", submit(1, "true"))
+assert job(browsers[3])["state"] == "queued", job(browsers[3])
+assert f"Next: job {browsers[3]} waits until fewer than 3 browser jobs" in cli("status")
+cli("cancel", browsers[0])
+expect(browsers[3], "running")
+for i in browsers[1:]:
+    cli("cancel", i)
+    cli("wait", i, code=130)
+ok("three browser jobs run at once, and other jobs pass the ones that wait")
 
 left = sp.check_output(["systemctl", "list-units", "--all", "--plain", "--no-legend", "boxjob-*"])
 assert not left.strip(), left
