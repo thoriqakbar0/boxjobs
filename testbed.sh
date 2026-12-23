@@ -30,6 +30,8 @@ start() {
     fi
     # boxjobs hands out cores by number, so show them all. The allowance still caps use at 4.
     incus config set "$name" limits.cpu="0-$(($(nproc --all) - 1))"
+    # An installed dispatcher counted the cores when it started, before this.
+    if within systemctl is-active -q boxjobs; then within systemctl restart boxjobs; fi
 
     within bash -ec '
         command -v zstd >/dev/null && exit
