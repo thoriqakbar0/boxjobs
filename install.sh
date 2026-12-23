@@ -36,12 +36,13 @@ fi
 
 install -d /usr/local/lib/boxjobs
 install -m 755 "$here"/{boxjobs.py,build-base.sh} /usr/local/lib/boxjobs/
-install -m 644 "$here"/{verify.py,verify_machines.py} /usr/local/lib/boxjobs/
-install -m 644 "$here"/boxjobs.{service,slice} /etc/systemd/system/
+install -m 644 "$here"/{verify.py,verify_machines.py,verify_disk.py} /usr/local/lib/boxjobs/
+install -m 644 "$here"/{boxjobs.service,boxjobs.slice,boxjobs-sweep.service,boxjobs-sweep.timer} /etc/systemd/system/
 ln -sfn /usr/local/lib/boxjobs/boxjobs.py /usr/local/bin/boxjobs
 systemctl daemon-reload
 systemctl enable boxjobs
 # Running jobs are separate units, so restarting the dispatcher leaves them alone.
 systemctl restart boxjobs
+systemctl enable --now boxjobs-sweep.timer
 incus image info base >/dev/null 2>&1 || /usr/local/lib/boxjobs/build-base.sh
 boxjobs status

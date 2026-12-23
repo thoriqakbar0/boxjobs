@@ -12,6 +12,7 @@ import socket
 import subprocess as sp
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path("/root/.local/state/boxjobs")
@@ -24,6 +25,15 @@ SLICE = "boxjobs.slice"
 HELD = {"starting", "running", "cancelling"}
 KEEP = 500
 PORTS = range(20000, 30000)
+# A machine's disk limit counts the 1.5 GiB base image too.
+DISK = 20 * G
+# Stopped machines are deleted after this many days, unless started with --keep.
+IDLE_DAYS = 3
+DISKS = {
+    "main": "/",
+    "temporary, held in memory": "/tmp",
+    "machines": "/var/lib/incus/storage-pools/default",
+}
 SELF = "/usr/local/bin/boxjobs"
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
@@ -215,6 +225,12 @@ def machines():
     return {m["name"]: m for m in json.loads(incus("list", "--format=json").stdout)}
 
 
+def settled():
+    """Leave out machines being created or deleted. Incus lists those as Error, without details."""
+    found = machines()
+    return {name: found[name] for name in found if found[name]["config"] is not None}
+
+
 def address(m):
     # Incus reports no network at all until the machine has started.
     network = m["state"]["network"] or {}
@@ -229,12 +245,73 @@ def stop_machine(name):
         incus("stop", name, "--force", check=False)
 
 
+def configure(name, keep, disk):
+    if keep:
+        incus("config", "set", name, "user.cleanup=never")
+    if disk:
+        size = f"size={disk}"
+        if "root" in machines()[name]["devices"]:
+            incus("config", "device", "set", name, "root", size)
+        else:
+            incus("config", "device", "override", name, "root", size)
+
+
+def stopped_at(m):
+    """When a sweep first saw it stopped, or None if it has been started since."""
+    at = float(m["config"].get("user.stopped") or 0)
+    return at if at > datetime.fromisoformat(m["last_used_at"]).timestamp() else None
+
+
+def fate(m):
+    """Say what happens to a machine's files after it stops."""
+    if m["config"].get("user.cleanup") != "auto":
+        return "files kept"
+    if m["status"] == "Stopped" and (at := stopped_at(m)):
+        return f"files deleted after {clock(at + IDLE_DAYS * 86400)}"
+    return f"files deleted {IDLE_DAYS} days after it stops"
+
+
+def forget(name):
+    save_ports({k: v for k, v in load_ports().items() if not k.startswith(f"{name}:")})
+
+
+def recount():
+    """Repair disk accounting. Deleting a machine can break it, and then no limit is enforced."""
+    pool = DISKS["machines"]
+    show = ["/usr/bin/btrfs", "quota", "status", pool]
+    state = sp.run(show, capture_output=True, text=True, check=True).stdout
+    if re.search(r"Inconsistent:\s+yes", state):
+        sp.run(["/usr/bin/btrfs", "quota", "rescan", "-w", pool], check=True)
+
+
+def sweep():
+    """Delete machines that have been stopped for too long. Only touches ones `up` marked."""
+    with queue():
+        rows = jobs()
+        for name, m in settled().items():
+            if m["status"] != "Stopped" or m["config"].get("user.cleanup") != "auto":
+                continue
+            if lease(rows, name):
+                continue
+            at = stopped_at(m)
+            if not at:
+                incus("config", "set", name, f"user.stopped={time.time():.0f}")
+            elif time.time() - at > IDLE_DAYS * 86400:
+                incus("delete", name)
+                forget(name)
+                print(f"deleted {name}, stopped since {clock(at)}", flush=True)
+
+
 def run_machine(i):
     """Hold a machine open until its lease ends. Runs inside the job's unit."""
     j = read(i)
     name = j["machine"]
     if name not in machines():
-        incus("init", "base", name, "-c", f"user.owner={j['owner']}")
+        size = ["-d", f"root,size={j.get('disk') or DISK}"]
+        incus("init", "base", name, "-c", f"user.owner={j['owner']}", *size)
+    if "user.cleanup" not in machines()[name]["config"]:
+        incus("config", "set", name, "user.cleanup=auto")
+    configure(name, j.get("keep"), j.get("disk"))
     pins = ",".join(f"{c}-{c}" for c in j["cores"])
     incus("config", "set", name, f"limits.cpu={pins}", f"limits.memory={j['mem']}")
     incus("config", "device", "remove", name, "work", check=False)
@@ -254,7 +331,7 @@ def run_machine(i):
         save(j)
     while machines()[name]["status"] == "Running":
         if time.time() >= read(i)["until"]:
-            print("lease ended; files are kept, run `boxjobs up` to continue")
+            print(f"lease ended; {fate(machines()[name])}, run `boxjobs up` to continue")
             stop_machine(name)
             break
         time.sleep(5)
@@ -291,6 +368,8 @@ def up(a, p):
                 "machine": a.name,
                 "until": time.time() + a.hours * 3600,
                 "mount": str(Path(a.mount).resolve(strict=True)) if a.mount else "",
+                "keep": a.keep,
+                "disk": a.disk,
             }
             j = add(a, rows, p, [SELF, "_machine", "ID"], a.name, extra)
         else:
@@ -305,8 +384,11 @@ def up(a, p):
     if "code" in j:
         print((ROOT / f"{i}.log").read_text(), file=sys.stderr)
         return j["code"] or 1
+    # The machine may have been running already, so its options were not applied at start.
+    configure(a.name, a.keep, a.disk)
     print(f"{a.name} is ready at {j['ip']} until {clock(j['until'])}")
     print(f"Run commands with: incus exec {a.name} -- COMMAND")
+    print(f"When it stops: {fate(machines()[a.name])}")
     return 0
 
 
@@ -325,8 +407,9 @@ def down(a):
         if a.name in machines():
             incus("delete", "--force", a.name)
         with queue():
-            ports = load_ports()
-            save_ports({k: v for k, v in ports.items() if not k.startswith(f"{a.name}:")})
+            forget(a.name)
+    elif a.name in (left := machines()):
+        print(f"{a.name} is stopped, {fate(left[a.name])}")
 
 
 def renew(a):
@@ -415,6 +498,7 @@ def parser():
     port.add_argument("service", nargs="?", default="web", help="one name per server")
 
     sub.add_parser("ports", help="show reserved ports")
+    sub.add_parser("disk", help="show free disk space and how much each machine uses")
     sub.add_parser("list", help="show job states and exit codes")
     sub.add_parser("status", help="show what is free and who holds the rest")
     return p
@@ -443,12 +527,18 @@ def machine_parsers(sub):
     start_it = sub.add_parser("up", help="create or restart a machine and wait until it is ready")
     size_options(start_it, 4, 4)
     start_it.add_argument("--mount", help="folder to share with the machine at the same path")
+    start_it.add_argument(
+        "--disk", type=memory, help=f"disk limit (default {DISK // G}G for a new machine)"
+    )
+    start_it.add_argument(
+        "--keep", action="store_true", help=f"never delete it for being stopped {IDLE_DAYS} days"
+    )
 
     extend = sub.add_parser("renew", help="restart a machine's lease from now")
     for q in (start_it, extend):
         q.add_argument("--hours", type=float, default=8, help="lease length (default 8)")
 
-    stop = sub.add_parser("down", help="stop a machine and keep its files")
+    stop = sub.add_parser("down", help=f"stop a machine, keeping its files {IDLE_DAYS} days")
     delete = sub.add_parser("rm", help="delete a machine and its files")
     open_port = sub.add_parser("expose", help="give a machine's port a free port on this server")
 
@@ -515,13 +605,34 @@ def status(rows):
         print(
             f"  {j['id']} {kind} {j['name']} | {j['state']} | {size} | {when} | {who} | {j['why']}"
         )
-    for name, m in machines().items():
+    for name, m in settled().items():
         if not lease(rows, name):
             owner = m["config"].get("user.owner")
             who = f"thread {owner}" if owner else "no thread"
-            print(f"  machine {name} | {m['status'].lower()}, no reservation | {who}")
+            state = m["status"].lower()
+            print(f"  machine {name} | {state}, no reservation | {fate(m)} | {who}")
     if systemctl("is-active", "--quiet", "boxjobs").returncode:
         print("WARNING: boxjobs.service is not running, so nothing will start")
+
+
+def disk():
+    for name, path in DISKS.items():
+        d = shutil.disk_usage(path)
+        used = d.used / (d.used + d.free)
+        full = " | NEARLY FULL, remove what you no longer need" if used >= 0.8 else ""
+        print(f"{path} ({name}) | {d.free / G:.0f}G free of {d.total / G:.0f}G{full}")
+    for name, m in settled().items():
+        # Incus leaves out the base image, which all machines share.
+        size = "size unknown"
+        if "root" in m["state"]["disk"]:
+            size = f"{m['state']['disk']['root']['usage'] / G:.1f}G beyond the base image"
+        limit = m["expanded_devices"]["root"].get("size")
+        cap = (
+            f"limit {int(limit) / G:g}G" if (limit or "").isdigit() else f"limit {limit or 'none'}"
+        )
+        owner = m["config"].get("user.owner")
+        who = f"thread {owner}" if owner else "no thread"
+        print(f"  machine {name} | {size}, {cap} | {m['status'].lower()}, {fate(m)} | {who}")
 
 
 def show_ports():
@@ -560,6 +671,7 @@ def main():
         "expose": lambda: expose(a),
         "logs": lambda: logs(a),
         "wait": lambda: wait(a),
+        "disk": disk,
     }
     if a.action in unlocked:
         return unlocked[a.action]()
@@ -585,5 +697,8 @@ if __name__ == "__main__":
         run_machine(int(sys.argv[2]))
     elif sys.argv[1:2] == ["_stop"]:
         stop_machine(sys.argv[2])
+    elif sys.argv[1:] == ["_sweep"]:
+        sweep()
+        recount()
     else:
         sys.exit(main())
