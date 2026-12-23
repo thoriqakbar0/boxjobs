@@ -15,7 +15,8 @@ odd = b"caf\xc3\xa9 \"'\\\n\t\x01\x7f \xf0\x9f\x98\x80"
 def cli(*args, code=0, program="boxjobs"):
     r = sp.run([program, *args], cwd=folder, capture_output=True, timeout=90, check=False)
     assert r.returncode == code, (args, r)
-    return r.stdout.decode(errors="surrogateescape").strip()
+    # Rust shows a byte that is not UTF-8 as a question mark, and Python prints it as it is.
+    return r.stdout.decode(errors="replace").strip()
 
 
 def use(version):
@@ -51,6 +52,19 @@ assert not (root / "active").exists(), "queue is busy"
 first = cli(program="boxjobs-use")
 pool = int(cli("status").split()[1])
 versions = ["python", "rust"]
+
+# Numbered far below the oldest job, so nothing else reuses the number.
+bad = root / "0.json"
+other = next(v for v in versions if v != first)
+bad.write_text("{")
+try:
+    cli(other, code=1, program="boxjobs-use")
+    assert cli(program="boxjobs-use") == first
+finally:
+    bad.unlink()
+assert not sp.run(["systemctl", "is-active", "-q", "boxjobs"], check=False).returncode
+ok("a version that can't read a saved job is refused, and nothing changes")
+
 try:
     for old, new in (versions, versions[::-1]):
         use(old)

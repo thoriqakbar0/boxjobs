@@ -7,7 +7,8 @@ lib=/usr/local/lib/boxjobs
 link=/usr/local/bin/boxjobs
 rust=$here/target/release/boxjobs
 # An old build must not end up beside newer Python code.
-if [ ! -x "$rust" ] || [ -n "$(find "$here"/{src,Cargo.toml,Cargo.lock} -newer "$rust" -print -quit)" ]; then
+if [ ! -x "$rust" ] || [ -n "$(find "$here"/{src,Cargo.toml,Cargo.lock} \
+    -type f ! -name 'cli-cases.*' -newer "$rust" -print -quit)" ]; then
     if [[ $(readlink $link || true) == */boxjobs-rust ]]; then
         echo "The Rust version is in use. Run \`cargo gc build --release\` first, or \`boxjobs-use python\`." >&2
         exit 1

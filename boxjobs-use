@@ -17,6 +17,11 @@ if [ ! -x "$program" ]; then
     echo "The $1 version is not installed. Run \`cargo gc build --release\` and install.sh in a checkout." >&2
     exit 1
 fi
+# It must be able to read every saved job, or nothing would run after the switch.
+if ! "$program" list >/dev/null; then
+    echo "The $1 version can't read the saved jobs, so nothing was changed." >&2
+    exit 1
+fi
 # Holding the queue means the dispatcher is never stopped halfway through a step.
 exec 9>>/root/.local/state/boxjobs/lock
 flock 9

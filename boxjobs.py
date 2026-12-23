@@ -760,6 +760,14 @@ def memory(value):
     return int(match[1]) * 1024 ** (" KMGT".index(match[2]) if match[2] else 0)
 
 
+def hours(value):
+    with contextlib.suppress(ValueError):
+        # An endless lease can't be saved in a form that every JSON reader accepts.
+        if math.isfinite(number := float(value)):
+            return number
+    raise argparse.ArgumentTypeError(f"invalid float value: {value!r}")
+
+
 def parser():
     p = argparse.ArgumentParser(
         description=__doc__,
@@ -817,7 +825,7 @@ def machine_parsers(sub):
 
     extend = sub.add_parser("renew", help="restart a machine's lease from now")
     for q in (start_it, extend):
-        q.add_argument("--hours", type=float, default=8, help="lease length (default 8)")
+        q.add_argument("--hours", type=hours, default=8, help="lease length (default 8)")
 
     stop = sub.add_parser("down", help=f"stop a machine, keeping its files {IDLE_DAYS} days")
     delete = sub.add_parser("rm", help="delete a machine and its files")
