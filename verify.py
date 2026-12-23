@@ -219,7 +219,7 @@ ok("a command killed for memory gets more the next time")
 
 
 def free():
-    return float(re.search(r"CPU ([\d.]+)G", cli("status"))[1])
+    return float(re.search(r"free \d+ CPU ([\d.]+)G", cli("status"))[1])
 
 
 before = free()
