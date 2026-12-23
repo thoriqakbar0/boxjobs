@@ -86,6 +86,8 @@ install)
 verify)
     shift
     [ $# -gt 0 ] || set -- verify verify_machines verify_disk
+    # The timer could delete an old test machine before verify_disk.py checks its own sweep.
+    within systemctl stop boxjobs-sweep.timer
     # verify_disk runs the cleanup itself and fails if the timer deletes its old machine first.
     trap 'within systemctl start boxjobs-sweep.timer' EXIT
     within systemctl stop boxjobs-sweep.timer boxjobs-sweep.service
