@@ -35,6 +35,15 @@ def expect(i, s):
     raise AssertionError((i, job(i), s))
 
 
+def age(i, seconds):
+    """Make a queued job look as if it has waited this much longer."""
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waited = job(i)
+        waited["added"] -= seconds
+        (root / f"{i}.json").write_text(json.dumps(waited))
+
+
 def ok(text):
     print("PASS", text, flush=True)
 
@@ -120,6 +129,8 @@ try:
     expect(ran, "running")
     large = submit(pool, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
     other = submit(pool, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
+    for i in (large, other):
+        age(i, 600)
     small = submit(1, "true")
     time.sleep(1)
     assert job(small)["state"] == "queued", job(small)
@@ -177,6 +188,7 @@ ok("run shows the output, returns the exit code and says what the job used")
 hold = submit(pool, "sleep", "60")
 expect(hold, "running")
 behind = submit(pool, "true")
+age(behind, 600)
 pipes = {"stdout": sp.PIPE, "stderr": sp.PIPE, "text": True}
 waiting = sp.Popen(["boxjobs", "run", "--mem", "300M", "--", "echo", "never"], **pipes)
 line = waiting.stderr.readline()

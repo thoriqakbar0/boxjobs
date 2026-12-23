@@ -25,3 +25,10 @@
 - A job that needs more memory than the server can free now lets others pass, and `boxjobs status` says so.
 - The dispatcher no longer rereads every finished job four times a second, which took about a quarter of a CPU core.
 - Added a Rust version with the same commands and files. `boxjobs-use rust` switches to it and `boxjobs-use python` switches back, with work still running. Python stays the default.
+- A full disk or a damaged job file no longer stops the queue. boxjobs keeps trying, carries on by itself, and says what is wrong in `boxjobs status` and the service log.
+- Later jobs that fit now start while the first one waits for room, until it has waited 10 minutes. After that nothing passes it.
+- Jobs are now stopped after 2 hours, with exit code 124. Use `--hours` for another limit. Jobs queued or running before the update keep having none.
+- When the server runs out of memory, machines now go before T3 and its agents. They also get less of a busy CPU than T3. Both apply from a machine's next start.
+- Fixed `boxjobs status` failing for everyone when a job's `--why` or folder wasn't valid UTF-8.
+- One job or machine stuck at its own memory limit no longer makes the others wait. `boxjobs status` names it.
+- Added an order of projects in `/etc/boxjobs.json`. Waiting work of a higher project starts first, and other work gets its turn after 30 minutes at most, except before the first project. `boxjobs status` shows each job's level.

@@ -50,11 +50,13 @@ fi
 place() { install -m 755 "$1" "$2.new" && mv -T "$2.new" "$2"; }
 install -d $lib
 install -m 755 "$here"/build-base.sh $lib/
-install -m 644 "$here"/verify{,_machines,_disk,_switch}.py $lib/
+install -m 644 "$here"/verify{,_trouble,_order,_machines,_disk,_switch}.py $lib/
 place "$here/boxjobs.py" $lib/boxjobs.py
 place "$here/boxjobs-use" /usr/local/bin/boxjobs-use
 if [ -n "$rust" ]; then place "$rust" $lib/boxjobs-rust; else rm -f $lib/boxjobs-rust; fi
 install -m 644 "$here"/{boxjobs.service,boxjobs.slice,boxjobs-sweep.service,boxjobs-sweep.timer} /etc/systemd/system/
+# Without this file every status would warn. An empty list means plain order.
+[ -e /etc/boxjobs.json ] || echo '{"levels": []}' >/etc/boxjobs.json
 # Python runs unless `boxjobs-use rust` was chosen.
 [ -e $link ] || ln -sfn $lib/boxjobs.py $link
 systemctl daemon-reload

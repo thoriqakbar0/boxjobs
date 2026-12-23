@@ -88,13 +88,20 @@ install)
 verify)
     shift
     if [ $# -eq 0 ]; then
-        set -- verify verify_machines verify_disk
+        set -- verify verify_trouble verify_order verify_machines verify_disk
         if within test -e /usr/local/lib/boxjobs/boxjobs-rust; then set -- "$@" verify_switch; fi
     fi
     # The timer could delete an old test machine before verify_disk.py checks its own sweep.
     within systemctl stop boxjobs-sweep.timer
     # verify_disk runs the cleanup itself and fails if the timer deletes its old machine first.
-    trap 'within systemctl start boxjobs-sweep.timer' EXIT
+    # The machine sees how stuck the whole server is, and that would hold the jobs of these tests.
+    # They bring their own figures where it matters.
+    within bash -ec '
+        mkdir -p /run/calm
+        for kind in some full; do echo "$kind avg10=0.00 avg60=0.00 avg300=0.00 total=0"; done |
+            tee /run/calm/memory /run/calm/io >/run/calm/cpu
+        mountpoint -q /proc/pressure || mount --bind /run/calm /proc/pressure'
+    trap 'within umount /proc/pressure; within systemctl start boxjobs-sweep.timer' EXIT
     within systemctl stop boxjobs-sweep.timer boxjobs-sweep.service
     for script; do
         echo "== $script"
