@@ -1,6 +1,8 @@
 # boxjobs in Blood
 
-An experimental version of boxjobs in [Blood](https://github.com/anomalyco/blood). It has the same commands as the Python and Rust versions and uses the same saved files. It is here to try and to test. `install.sh` doesn't install it, and `boxjobs-use` can't choose it.
+**Run ten coding agents on one server without them fighting over it.** boxjobs gives each job its own CPU cores and a memory limit, and lines up the rest.
+
+This is an experimental version in [Blood](https://github.com/anomalyco/blood). It uses the same saved files as the Python version, but it doesn't have the newest changes yet: the project order, the time limit for jobs, and the 10-minute rule. It is here to try and to test. `install.sh` doesn't install it, and `boxjobs-use` can't choose it.
 
 ## Build and test
 
