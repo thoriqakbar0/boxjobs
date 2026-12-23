@@ -8,7 +8,8 @@ from pathlib import Path
 
 root = Path("/root/.local/state/boxjobs")
 folder = tempfile.mkdtemp(prefix="boxjobs-switch-")
-odd = b"caf\xc3\xa9 \xff \"'\\\n\t\x01\x7f \xf0\x9f\x98\x80"
+# systemd takes only UTF-8 arguments, so other bytes appear only in --why.
+odd = b"caf\xc3\xa9 \"'\\\n\t\x01\x7f \xf0\x9f\x98\x80"
 
 
 def cli(*args, code=0, program="boxjobs"):
@@ -58,7 +59,7 @@ try:
         cli("wait", learned)
         port = cli("port", old)
         cli("up", "vtest-switch", "--cpu", "1", "--mem", "1G", "--hours", "1")
-        size = ("--cpu", str(pool - 1), "--mem", "256M", "--why", odd)
+        size = ("--cpu", str(pool - 1), "--mem", "256M", "--why", odd + b"\xff")
         running = cli("submit", *size, "--", "sh", "-c", "sleep 12; echo survived; exit 7")
         queued = cli("submit", "--cpu", "2", "--mem", "256M", "--", "printf", "%s", odd)
         expect(running, "running")
