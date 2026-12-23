@@ -88,7 +88,7 @@ install)
 verify)
     shift
     if [ $# -eq 0 ]; then
-        set -- verify verify_machines verify_disk
+        set -- verify verify_trouble verify_machines verify_disk
         if within test -e /usr/local/lib/boxjobs/boxjobs-rust; then set -- "$@" verify_switch; fi
     fi
     # The timer could delete an old test machine before verify_disk.py checks its own sweep.

@@ -1,5 +1,7 @@
 [Unit]
 Description=boxjobs queue dispatcher
+# Never give up, however often it fails. Nothing else starts the jobs.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/boxjobs _dispatch

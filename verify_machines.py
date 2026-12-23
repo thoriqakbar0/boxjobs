@@ -57,6 +57,15 @@ try:
     assert (work / "reply.txt").read_text() == "back\n" and (work / "reply.txt").stat().st_uid == 0
     ok("each sees only its own CPU and memory, and the shared folder works both ways")
 
+    score = "cat /proc/self/oom_score_adj"
+    # The last one is a child of the shell, so it shows what the shell managed to change.
+    lower = f"cat /proc/1/oom_score_adj; {score}; echo 0 >/proc/$$/oom_score_adj; {score}"
+    out = inside(A, "sh", "-c", lower).split()
+    assert out == ["450"] * 3, out
+    weight = Path(f"/sys/fs/cgroup/lxc.payload.{A}/cpu.weight").read_text().strip()
+    assert int(weight) <= 50, weight
+    ok("when memory or CPU runs short, a machine loses to T3 and can't change that")
+
     for m in (A, B):
         inside(m, "sh", "-c", f"mkdir -p /s && echo {m} > /s/index.html")
         serve = ("python3", "-m", "http.server", "3000")

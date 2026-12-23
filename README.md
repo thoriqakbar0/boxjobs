@@ -51,9 +51,13 @@ boxjobs wait "$id"
 boxjobs cancel "$id"
 ```
 
-Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why. Jobs start strictly in order, so a large job is never starved by small ones. The exception is a job that needs more memory than would be free with nothing running. Others pass it once that has been so for a minute.
+Each job gets its own cores, so `nproc` reports the number it asked for. A job that goes over its memory limit is killed with exit code 137, and its log says why.
 
-New jobs also wait while the server is overloaded, which means every task was stuck on memory for 2% of the last minute, or on disk for 10%. If no job is running, the first in line still starts, but at least a minute after the last machine did. Otherwise it goes after 10 minutes anyway. Running jobs are left alone.
+Jobs start in order. While the first one waits for room, later jobs that fit may start before it, until it has waited 10 minutes. After that nothing passes it, so a large job is never starved by small ones. Machines never pass a waiting job. A job that needs more memory than would be free with nothing running is always passed, once that has been so for a minute.
+
+A job is stopped after 2 hours, with exit code 124 and a line in its log. Give a longer one `--hours 5`.
+
+New jobs also wait while the server is overloaded, which means every task was stuck on memory for 2% of the last minute, or on disk for 10%. If no job is running, the first in line still starts, but at least a minute after the last machine did. Otherwise it goes after 10 minutes anyway. Running jobs are left alone. A job or machine that is only stuck at its own memory limit doesn't count, and `boxjobs status` names it.
 
 Mark browser suites with `--kind browser`. At most three of them run at once, and other jobs pass the ones that wait.
 
@@ -61,7 +65,7 @@ Jobs run in the folder you submit from, with your `PATH` and a minimal environme
 
 For each finished job, boxjobs also keeps its peak memory (with and without cached files), its CPU time, how long memory and disk stalled the server while it ran, and a hash that identifies the command and project.
 
-`wait` returns the command's exit code, 128 plus the signal number, 130 if cancelled, 127 for a missing command, 126 if it couldn't start or 125 if a reboot interrupted it.
+`wait` returns the command's exit code, 128 plus the signal number, 130 if cancelled, 127 for a missing command, 126 if it couldn't start, 124 if it reached its time limit or 125 if a reboot interrupted it.
 
 ## Machines
 
@@ -108,7 +112,9 @@ A folder keeps its numbers until it is deleted. Ports come from 20000 to 29999.
 
 The pool leaves 4 cores and 12 GiB for the system. Jobs wait when live free memory is short, even if the pool has room.
 
-A job counts for what its command is expected to need, or for what it really needs once that is more. A command boxjobs hasn't seen finish counts for its whole limit. Machines always count in full. 2 GiB stays free in case running jobs grow, and if the server still runs out, a job is stopped before T3 or SSH.
+A job counts for what its command is expected to need, or for what it really needs once that is more. A command boxjobs hasn't seen finish counts for its whole limit. Machines always count in full. 2 GiB stays free in case running jobs grow, and if the server still runs out, jobs are stopped first, then what runs in machines, and only then agents and T3. Machines also get half of T3's share of a busy CPU, like all jobs together.
+
+If boxjobs can't do its work, for example because the disk is full, it keeps trying and carries on by itself afterwards. `boxjobs status` and `journalctl -u boxjobs` say what is wrong. A damaged job file is left out with a warning, and the other jobs carry on.
 
 ## Verify
 
@@ -116,14 +122,15 @@ A job counts for what its command is expected to need, or for what it really nee
 
 ```sh
 python3 verify.py
+python3 verify_trouble.py    # only in a separate machine, see below
 python3 verify_machines.py
 python3 verify_disk.py
 python3 verify_switch.py
 ```
 
-The first covers the queue and takes about a minute and a half. The second creates and deletes machines named `vtest-a` and `vtest-b`. The third does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup. The last one needs both versions installed. It switches between them while a job runs, another waits and a machine named `vtest-switch` is up.
+The first covers the queue and takes about a minute and a half. The second fills a small disk, damages saved files and lets a job hang. It hides the saved jobs for a few seconds, so never run it on a server in use. The third creates and deletes machines named `vtest-a` and `vtest-b`. The fourth does the same with `dtest-*` machines, to check disk limits and the 3-day cleanup. The last one needs both versions installed. It switches between them while a job runs, another waits and a machine named `vtest-switch` is up.
 
-The first three test the version in use, so run them once with each.
+All but the last test the version in use, so run them once with each.
 
 To run them without touching the live queue, use a separate machine on a server that already has boxjobs:
 

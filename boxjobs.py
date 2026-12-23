@@ -15,17 +15,21 @@ import socket
 import subprocess as sp
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path("/root/.local/state/boxjobs")
 FLAG = ROOT / "active"
+# What stops the dispatcher from doing its work. In memory, so a full disk can't hide it.
+PROBLEM = Path("/run/boxjobs.problem")
 G = 1024**3
 # Cores 0-3 and 12 GiB stay free for T3, its agents, SSH and the system.
 CORES = range(4, os.cpu_count())
 RAM = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // G - 12) * G
 SLICE = "boxjobs.slice"
 HELD = {"starting", "running", "cancelling"}
+STATES = HELD | {"queued", "cancelled", "done", "failed"}
 KEEP = 500
 PORTS = range(20000, 30000)
 # A machine's disk limit counts the 1.5 GiB base image too.
@@ -53,6 +57,15 @@ KINDS = {"browser": 3}
 BOOT = 180
 # Others pass a job once it has needed more than the server can free for this many seconds.
 PATIENCE = 60
+# Later jobs that fit may start before an earlier one until it has waited this many seconds.
+# After that nothing passes it, so small jobs can't keep a large one waiting for ever.
+WAIT = 600
+# Jobs are stopped after this many hours, unless they ask for another limit.
+LIMIT = 2
+# When memory runs out, jobs (500) go first, then machines, then agents (300) and T3 (100).
+MACHINE_OOM = 450
+# The share of a busy CPU a machine gets, against 100 for T3. It is the same for all jobs together.
+MACHINE_CPU = 50
 CALLER = os.environ.get("T3CODE_THREAD_ID", "")
 
 
@@ -77,20 +90,78 @@ def save(job):
     replace(f"{job['id']}.json", json.dumps(job))
 
 
+class Damaged(Exception):
+    """A saved job that can't be used."""
+
+
+TEXT = {"name", "cwd", "owner", "why", "path", "key", "kind", "machine", "mount", "ip"}
+WHOLE = {"id", "cpu", "mem", "expect", "needed", "peak", "result", "code"}
+NUMBER = {"added", "started", "ended", "until", "hours", "oversized", "held", "cpu_seconds"}
+
+
+def check(i, j):
+    """Refuse a job with missing or wrong fields, which would fail later among the good ones."""
+    if not isinstance(j, dict):
+        raise Damaged("not a job")
+    need = {"id", "state", "name", "cpu", "mem"}
+    if "code" not in j:
+        need |= {"cwd", "owner", "why", "added"}
+        need |= {"argv", "path"} if j.get("state") == "queued" else {"cores", "started"}
+    if missing := sorted(need - j.keys()):
+        raise Damaged(f"no {missing[0]}")
+    for names, kind in ((TEXT, str), (WHOLE, int), (NUMBER, (int, float))):
+        for name in sorted(names & j.keys()):
+            if not isinstance(j[name], kind):
+                raise Damaged(f"wrong {name}")
+    for name, kind in (("argv", str), ("cores", int)):
+        values = j.get(name, [])
+        if not isinstance(values, list) or not all(isinstance(v, kind) for v in values):
+            raise Damaged(f"wrong {name}")
+    if j["id"] != i or j["state"] not in STATES or j.get("kind", "browser") not in KINDS:
+        raise Damaged("wrong id, state or kind")
+    return j
+
+
+def load(i):
+    try:
+        return check(i, json.loads((ROOT / f"{i}.json").read_text()))
+    except (ValueError, RecursionError, IsADirectoryError) as e:
+        raise Damaged(str(e)) from e
+
+
 def read(i):
     try:
-        return json.loads((ROOT / f"{i}.json").read_text())
+        return load(i)
     except FileNotFoundError:
         raise SystemExit(f"Unknown job {i}") from None
+    except Damaged as e:
+        raise SystemExit(f"{ROOT}/{i}.json can't be read: {e}") from None
 
 
 def saved():
     # The dispatcher calls this all the time, and glob() takes ten times as long.
-    return {int(name[:-5]) for name in os.listdir(ROOT) if name.endswith(".json")}
+    names = (name[:-5] for name in os.listdir(ROOT) if name.endswith(".json"))
+    return {int(name) for name in names if name.isascii() and name.isdigit()}
+
+
+# Jobs that were left out because their file is damaged, and why.
+DAMAGED = {}
+
+
+def readable(ids):
+    """These jobs in order, without damaged ones, so a bad file can't stop the others."""
+    rows = []
+    for i in sorted(ids):
+        try:
+            rows.append(load(i))
+            DAMAGED.pop(i, None)
+        except Damaged as e:
+            DAMAGED[i] = f"{ROOT}/{i}.json can't be read, so job {i} is left out: {e}"
+    return rows
 
 
 def jobs():
-    return [read(i) for i in sorted(saved())]
+    return readable(saved())
 
 
 def unfinished(done):
@@ -99,14 +170,20 @@ def unfinished(done):
     # A file deleted by hand frees its number, and a new job with that number must still start.
     # This misses one deleted and made again between two looks, which no command does.
     done &= ids
-    rows = [read(i) for i in sorted(ids - done)]
+    for i in DAMAGED.keys() - ids:
+        del DAMAGED[i]
+    rows = readable(ids - done)
     done |= {j["id"] for j in rows if "code" in j}
     return [j for j in rows if "code" not in j]
 
 
 def note(j, text):
-    with (ROOT / f"{j['id']}.log").open("a") as log:
-        log.write(f"boxjobs: {text}\n")
+    """Add a line to the job's log, once even if saving the job fails and is tried again."""
+    line = f"boxjobs: {text}\n".encode(errors="replace")
+    with (ROOT / f"{j['id']}.log").open("a+b") as log:
+        log.seek(max(0, log.tell() - len(line)))
+        if log.read() != line:
+            log.write(line)
 
 
 def pressure(field):
@@ -127,7 +204,47 @@ def overloaded(rows):
     held = [j for j in rows if j["state"] in HELD]
     if not any("machine" not in j or j.get("started", 0) > recent for j in held):
         return {}
-    return {k: v for k, v in pressure("avg60").items() if v >= BUSY[k]}
+    stuck = {k: v for k, v in pressure("avg60").items() if v >= BUSY[k]}
+    if stuck and (alone := cramped(rows)):
+        # Work at its own memory limit stalls by itself, however much memory the server has left.
+        # That is no reason to hold others, unless something else is stalled as well.
+        others = [g for g in groups(rows).values() if g not in alone.values()]
+        stuck = {k: v for k, v in stuck.items() if any(stalled(g, k) >= BUSY[k] for g in others)}
+    return stuck
+
+
+def groups(rows):
+    """The control groups that work runs in: every held job and machine, and the rest."""
+    top = Path("/sys/fs/cgroup")
+    found = {name: top / f"{name}.slice" for name in ("system", "user")}
+    for j in rows:
+        if j["state"] in HELD:
+            name = f"{'machine' if 'machine' in j else 'job'} {j['id']} ({j['name']})"
+            found[name] = top / SLICE / unit(j)
+            if "machine" in j:
+                found[name] = top / f"lxc.payload.{j['machine']}"
+    return found
+
+
+def stalled(group, kind):
+    """The percent of the last minute in which everything in a group was stuck."""
+    with contextlib.suppress(OSError):
+        text = (group / f"{kind}.pressure").read_text()
+        return float(re.search(r"^full avg10=\S+ avg60=([\d.]+)", text, re.M)[1])
+    return 0
+
+
+def cramped(rows):
+    """Jobs and machines that are stuck because they fill their own memory limit."""
+    found = {}
+    for name, group in groups(rows).items():
+        with contextlib.suppress(OSError, ValueError):
+            # Without a limit this file says "max", and the group can't be at it.
+            limit = int((group / "memory.max").read_text())
+            full = int((group / "memory.current").read_text()) >= 0.95 * limit
+            if full and stalled(group, "memory") >= BUSY["memory"]:
+                found[name] = group
+    return found
 
 
 def measure(j, s):
@@ -232,6 +349,11 @@ def available(held):
     return free + used - FLOOR
 
 
+def late(j):
+    """Whether a queued job has waited so long that nothing may pass it any more."""
+    return time.time() - j["added"] >= WAIT
+
+
 def remaining(rows):
     held = [j for j in rows if j["state"] in HELD]
     taken = {c for j in held for c in j["cores"]}
@@ -273,6 +395,13 @@ def next_up(rows):
     return next((j for j in queued if not passed(rows, j)), queued[0] if queued else None)
 
 
+def blocker(rows, j):
+    """The job that this one waits for: an earlier one that it may not pass, or itself."""
+    ahead = [r for r in rows if r["state"] == "queued" and r["id"] < j["id"]]
+    ahead = [r for r in ahead if not passed(rows, r)]
+    return next((r for r in ahead if late(r) or "machine" in j), j)
+
+
 def reason(rows, j):
     """Say in one line why a queued job hasn't started."""
     if crowded(rows, j):
@@ -281,7 +410,7 @@ def reason(rows, j):
     if booked(j) > most:
         most = f"{max(0, most) / G:.1f}G"
         return f"needs {booked(j) / G:.3g}G, but only {most} would be free with nothing running"
-    first = next_up(rows)
+    first = blocker(rows, j)
     cores, mem = remaining(rows)
     short = []
     if first["cpu"] > len(cores):
@@ -318,10 +447,10 @@ def start(j, cores):
     if "machine" not in j:
         j["needed"] = 0
     if "hours" in j:
-        # The lease starts now, not when it was asked for.
+        # The lease or time limit starts now, not when it was asked for.
         j["until"] = j["started"] + j["hours"] * 3600
     save(j)
-    # If the server itself runs out of memory, a job goes before T3, SSH or a machine.
+    # If the server itself runs out of memory, a job goes before a machine, T3 or SSH.
     stop = ["--property=TimeoutStopSec=2", "--property=OOMScoreAdjust=500"]
     if "machine" in j:
         # Runs however the unit ends, so a machine never outlives its reservation.
@@ -329,39 +458,40 @@ def start(j, cores):
             "--property=TimeoutStopSec=40",
             f"--property=ExecStopPost={SELF} _stop {j['machine']}",
         ]
-    r = sp.run(
-        [
-            "/usr/bin/systemd-run",
-            "--quiet",
-            "--expand-environment=no",
-            "--service-type=exec",
-            "--remain-after-exit",
-            "--uid=root",
-            f"--unit={unit(j)}",
-            f"--slice={SLICE}",
-            f"--working-directory={j['cwd']}",
-            f"--setenv=PATH={j['path']}",
-            f"--property=AllowedCPUs={','.join(map(str, cores))}",
-            f"--property=MemoryMax={j['mem']}",
-            "--property=MemorySwapMax=0",
-            "--property=OOMPolicy=kill",
-            *stop,
-            f"--property=StandardOutput=append:{ROOT}/{j['id']}.log",
-            f"--property=StandardError=append:{ROOT}/{j['id']}.log",
-            "--",
-            # The shell reports a missing command as 127 in the job's own log.
-            "/bin/sh",
-            "-c",
-            'exec "$@"',
-            "sh",
-            *j["argv"],
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if r.returncode:
-        note(j, r.stderr.strip())
+    command = [
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--expand-environment=no",
+        "--service-type=exec",
+        "--remain-after-exit",
+        "--uid=root",
+        f"--unit={unit(j)}",
+        f"--slice={SLICE}",
+        f"--working-directory={j['cwd']}",
+        f"--setenv=PATH={j['path']}",
+        f"--property=AllowedCPUs={','.join(map(str, cores))}",
+        f"--property=MemoryMax={j['mem']}",
+        "--property=MemorySwapMax=0",
+        "--property=OOMPolicy=kill",
+        *stop,
+        f"--property=StandardOutput=append:{ROOT}/{j['id']}.log",
+        f"--property=StandardError=append:{ROOT}/{j['id']}.log",
+        "--",
+        # The shell reports a missing command as 127 in the job's own log.
+        "/bin/sh",
+        "-c",
+        'exec "$@"',
+        "sh",
+        *j["argv"],
+    ]
+    try:
+        r = sp.run(command, capture_output=True, text=True, errors="replace", check=False)
+        problem = r.stderr.strip() if r.returncode else None
+    except (OSError, ValueError) as e:
+        # Such as a command that is just too long once these options are added.
+        problem = str(e)
+    if problem is not None:
+        note(j, problem)
         systemctl("reset-failed", unit(j))
         finish(j, "failed", 126)
     else:
@@ -369,10 +499,16 @@ def start(j, cores):
         save(j)
 
 
+def over(j):
+    """Whether a job has used up its time. A machine watches its own lease."""
+    return "machine" not in j and time.time() >= j.get("until", math.inf)
+
+
 def maintain(j):
     watch(j)
     s = show(j)
     gone = s["LoadState"] == "not-found"
+    ended = s["ActiveState"] == "failed" or s["SubState"] == "exited"
     if j["state"] == "cancelling":
         if gone or s["ActiveState"] in {"inactive", "failed"}:
             systemctl("reset-failed", unit(j))
@@ -388,10 +524,13 @@ def maintain(j):
     elif gone:
         note(j, "lost, probably because the machine restarted")
         finish(j, "failed", 125)
-    elif s["ActiveState"] == "failed" or s["SubState"] == "exited":
+    elif ended or over(j) or "result" in j:
         if "result" not in j:
             j["result"] = int(s["ExecMainStatus"]) + (0 if s["ExecMainCode"] == "1" else 128)
-            if s["Result"] == "oom-kill":
+            if not ended:
+                j["result"] = 124
+                note(j, f"stopped at its {j['hours']:g}h time limit. Give it more with --hours")
+            elif s["Result"] == "oom-kill":
                 j["result"] = 137
                 note(j, f"killed for going over its {j['mem'] / G:g}G memory limit")
             measure(j, s)
@@ -407,35 +546,85 @@ def maintain(j):
 
 
 def tick(done):
+    """Look at every job once. Returns the problems that kept a job from being looked after."""
+    problems = []
     rows = unfinished(done)
-    if not rows:
+    if not rows and not DAMAGED:
         FLAG.unlink(missing_ok=True)
     for j in rows:
         if j["state"] in HELD:
-            maintain(j)
+            with trouble(problems, j):
+                maintain(j)
     queued = [j for j in rows if j["state"] == "queued"]
-    # All of them, since the loop below stops at the first one that has to wait.
     if queued:
-        size_up(queued, capacity(rows))
-    # Strictly first in, first out, so a large job is never starved by small ones.
+        # All of them, since the loop below can stop before the last one.
+        with trouble(problems):
+            size_up(queued, capacity(rows))
+        start_some(rows, queued, problems)
+    return problems
+
+
+def start_some(rows, queued, problems):
+    """Start what fits, in order. A job that doesn't fit is passed until it has waited too long."""
+    room = remaining(rows)
+    behind = False
     for j in queued:
-        if not passed(rows, j):
-            cores, mem = remaining(rows)
-            if j["cpu"] > len(cores) or booked(j) > mem or hold(rows, j):
+        if passed(rows, j):
+            continue
+        if j["cpu"] > len(room[0]) or booked(j) > room[1]:
+            if late(j):
                 return
-            start(j, cores[: j["cpu"]])
+            behind = True
+        # A machine can stay for days, so it never goes before a job that waits for room.
+        elif not behind or "machine" not in j:
+            with trouble(problems, j):
+                if hold(rows, j):
+                    return
+                start(j, room[0][: j["cpu"]])
+            room = remaining(rows)
+
+
+@contextlib.contextmanager
+def trouble(problems, j=None):
+    """Note what went wrong with one job and carry on with the next."""
+    try:
+        yield
+    except Exception as e:
+        where = f"job {j['id']}: " if j else ""
+        problems.append(f"{where}{type(e).__name__}: {e}")
+        if not isinstance(e, OSError):
+            traceback.print_exc()
+
+
+def report(problems, last):
+    """Put new problems in the service log, and all of them where `status` finds them."""
+    for text in problems:
+        if text not in (last or []):
+            print(f"PROBLEM, will keep trying: {text}", file=sys.stderr, flush=True)
+    if last and not problems:
+        print("Working again", file=sys.stderr, flush=True)
+    if problems != last:
+        with contextlib.suppress(OSError):
+            PROBLEM.write_text("\n".join(problems))
 
 
 def dispatch():
     done = set()
+    last = None
     while True:
-        if FLAG.exists():
-            with queue():
-                tick(done)
-        else:
-            # Files can be deleted unseen while nothing runs.
-            done.clear()
-        time.sleep(0.25)
+        problems = []
+        # Whatever goes wrong, such as a full disk, may be over the next time.
+        with trouble(problems):
+            if FLAG.exists():
+                with queue():
+                    problems += tick(done)
+                    problems += DAMAGED.values()
+            else:
+                # Files can be deleted unseen while nothing runs.
+                done.clear()
+        report(problems, last)
+        last = problems
+        time.sleep(1 if problems else 0.25)
 
 
 def incus(*args, check=True):
@@ -526,6 +715,17 @@ def sweep():
                 print(f"deleted {name}, stopped since {clock(at)}", flush=True)
 
 
+def give_way(name):
+    """Make a machine that is about to start lose to T3 and SSH when memory or CPU runs short."""
+    config = machines()[name]["config"]
+    lines = [x for x in config.get("raw.lxc", "").splitlines() if "oom_score_adj" not in x]
+    lines.append(f"lxc.proc.oom_score_adj = {MACHINE_OOM}")
+    incus("config", "set", name, "raw.lxc=" + "\n".join(lines))
+    # Someone may have set a fixed allowance such as 400ms/100ms, which is stricter.
+    if "ms" not in config.get("limits.cpu.allowance", ""):
+        incus("config", "set", name, f"limits.cpu.allowance={MACHINE_CPU}%")
+
+
 def run_machine(i):
     """Hold a machine open until its lease ends. Runs inside the job's unit."""
     j = read(i)
@@ -538,6 +738,7 @@ def run_machine(i):
     configure(name, j.get("keep"), j.get("disk"))
     pins = ",".join(f"{c}-{c}" for c in j["cores"])
     incus("config", "set", name, f"limits.cpu={pins}", f"limits.memory={j['mem']}")
+    give_way(name)
     incus("config", "device", "remove", name, "work", check=False)
     incus("start", name)
     deadline = min(time.time() + BOOT, j["until"])
@@ -768,6 +969,12 @@ def hours(value):
     raise argparse.ArgumentTypeError(f"invalid float value: {value!r}")
 
 
+def limit(value):
+    if (number := hours(value)) > 0:
+        return number
+    raise argparse.ArgumentTypeError("use more than 0 hours")
+
+
 def parser():
     p = argparse.ArgumentParser(
         description=__doc__,
@@ -802,6 +1009,9 @@ def job_parsers(sub):
     size_options(later, 1, 1)
     for q in (run, later):
         q.add_argument("--kind", choices=KINDS, help="limits how many of these run at once")
+        q.add_argument(
+            "--hours", type=limit, default=LIMIT, help=f"stop it after this long (default {LIMIT})"
+        )
         q.add_argument("argv", nargs=argparse.REMAINDER, help="-- command [args ...]")
 
     sub.add_parser("wait", help="return job exit code").add_argument("id", type=int)
@@ -843,7 +1053,7 @@ def add(a, rows, p, argv, name, extra):
     for old in [j for j in rows if "code" in j][:-KEEP]:
         for suffix in ("json", "log"):
             (ROOT / f"{old['id']}.{suffix}").unlink(missing_ok=True)
-    i = rows[-1]["id"] + 1 if rows else 1
+    i = max(saved(), default=0) + 1
     (ROOT / f"{i}.log").touch()
     j = {
         "id": i,
@@ -877,6 +1087,7 @@ def enqueue(a, rows, p):
         extra["expect"] = min(expect, a.mem)
     if a.kind:
         extra["kind"] = a.kind
+    extra["hours"] = a.hours
     return add(a, rows, p, argv, Path(argv[0]).name, extra)
 
 
@@ -957,6 +1168,10 @@ def listing(rows):
     for j in rows:
         size = f"{j['mem'] / G:.3g}G"
         print(j["id"], j["state"], j["cpu"], size, j.get("code", "-"), repr(j["name"]))
+    for text in DAMAGED.values():
+        print(text, file=sys.stderr)
+    # `boxjobs-use` asks this before it switches to a version that can't read them all.
+    return 1 if DAMAGED else 0
 
 
 def status(rows):
@@ -972,9 +1187,13 @@ def status(rows):
         if "code" in j:
             continue
         kind = "machine" if "machine" in j else "job"
-        when = f"until {clock(j['until'])}" if "until" in j else f"since {clock(j['added'])}"
-        if j["state"] == "queued" and "hours" in j:
-            when = f"for {j['hours']:g}h once it starts"
+        when = f"since {clock(j['added'])}"
+        if "machine" in j:
+            when = f"until {clock(j['until'])}"
+            if j["state"] == "queued":
+                when = f"for {j['hours']:g}h once it starts"
+        elif "until" in j:
+            when += f", at most until {clock(j['until'])}"
         size = f"{j['cpu']} CPU {j['mem'] / G:.3g}G"
         if booked(j) < j["mem"]:
             size = f"{j['cpu']} CPU {booked(j) / G:.3g}G, limit {j['mem'] / G:.3g}G"
@@ -990,6 +1209,15 @@ def status(rows):
             print(f"  machine {name} | {state}, no reservation | {fate(m)} | {who}")
     if systemctl("is-active", "--quiet", "boxjobs").returncode:
         print("WARNING: boxjobs.service is not running, so nothing will start")
+    with contextlib.suppress(OSError):
+        for text in PROBLEM.read_text().splitlines():
+            if text not in DAMAGED.values():
+                print(f"WARNING: boxjobs has a problem and keeps trying: {text}")
+    for text in DAMAGED.values():
+        print(f"WARNING: {text}")
+    for name, group in cramped(rows).items():
+        share = stalled(group, "memory")
+        print(f"WARNING: {name} fills its memory limit and is stuck {share:.0f}% of the time")
 
 
 def disk():
@@ -1068,6 +1296,9 @@ def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
+    for stream in (sys.stdout, sys.stderr):
+        # Folders and --why can hold bytes that aren't UTF-8. Show them as they are.
+        stream.reconfigure(errors="surrogateescape")
     ROOT.mkdir(parents=True, exist_ok=True)
     if sys.argv[1:] == ["_dispatch"]:
         dispatch()
