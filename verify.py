@@ -119,6 +119,7 @@ try:
     ran = submit(1, "sleep", "60")
     expect(ran, "running")
     large = submit(pool, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
+    other = submit(pool, "sh", "-c", f"true # {time.time()}", mem=f"{total}G")
     small = submit(1, "true")
     time.sleep(1)
     assert job(small)["state"] == "queued", job(small)
@@ -126,11 +127,12 @@ try:
     assert line in cli("status"), cli("status")
     with (root / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        waited = job(large)
-        waited["oversized"] -= 61
-        (root / f"{large}.json").write_text(json.dumps(waited))
+        for i in (large, other):
+            waited = job(i)
+            waited["oversized"] -= 61
+            (root / f"{i}.json").write_text(json.dumps(waited))
     cli("wait", small)
-    ok("others pass a job that has been too large for the server for a minute")
+    ok("others pass jobs that have been too large for a minute, counted for all at once")
 
     free_memory(total + 8)
     time.sleep(1)
@@ -141,6 +143,7 @@ try:
     free_memory(total + 8)
     cli("cancel", ran)
     cli("wait", large)
+    cli("wait", other)
     cli("wait", small)
     ok("a short dip in free memory doesn't let others pass, and the large job starts first")
 finally:

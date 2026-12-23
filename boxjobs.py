@@ -229,10 +229,9 @@ def crowded(rows, j):
     return "kind" in j and len(same) >= KINDS[j["kind"]]
 
 
-def oversized(rows, j):
-    """How much jobs could use with nothing running, if this job needs more. Otherwise None."""
-    most = min(RAM, available([r for r in rows if r["state"] in HELD]))
-    return most if booked(j) > most else None
+def capacity(rows):
+    """How much memory jobs could use if none were running."""
+    return min(RAM, available([r for r in rows if r["state"] in HELD]))
 
 
 def passed(rows, j):
@@ -240,15 +239,16 @@ def passed(rows, j):
     return crowded(rows, j) or time.time() - j.get("oversized", time.time()) > PATIENCE
 
 
-def size_up(rows, j):
-    """Note since when a job is too large. Free memory moves, so a short dip must not count."""
-    fits = oversized(rows, j) is None
-    if fits == ("oversized" in j):
-        if fits:
-            del j["oversized"]
-        else:
-            j["oversized"] = time.time()
-        save(j)
+def size_up(queued, most):
+    """Note since when each job is too large. Free memory moves, so a short dip must not count."""
+    for j in queued:
+        fits = booked(j) <= most
+        if fits == ("oversized" in j):
+            if fits:
+                del j["oversized"]
+            else:
+                j["oversized"] = time.time()
+            save(j)
 
 
 def next_up(rows):
@@ -261,8 +261,8 @@ def reason(rows, j):
     """Say in one line why a queued job hasn't started."""
     if crowded(rows, j):
         return f"waits until fewer than {KINDS[j['kind']]} {j['kind']} jobs are running"
-    most = oversized(rows, j)
-    if most is not None:
+    most = capacity(rows)
+    if booked(j) > most:
         most = f"{max(0, most) / G:.1f}G"
         return f"needs {booked(j) / G:.3g}G, but only {most} would be free with nothing running"
     first = next_up(rows)
@@ -397,11 +397,12 @@ def tick():
     for j in rows:
         if j["state"] in HELD:
             maintain(j)
+    queued = [j for j in rows if j["state"] == "queued"]
+    # All of them, since the loop below stops at the first one that has to wait.
+    if queued:
+        size_up(queued, capacity(rows))
     # Strictly first in, first out, so a large job is never starved by small ones.
-    for j in rows:
-        if j["state"] != "queued":
-            continue
-        size_up(rows, j)
+    for j in queued:
         if not passed(rows, j):
             cores, mem = remaining(rows)
             if j["cpu"] > len(cores) or booked(j) > mem or hold(rows, j):
