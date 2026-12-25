@@ -20,12 +20,14 @@ When the CPU is busy, all jobs together get half the share that T3 Code gets. Ea
 
 | | CPU | Memory limit |
 | --- | --- | --- |
-| `run` | 4 cores | learned from earlier runs, or 6G for a new command |
+| `run` | learned from earlier runs, or 4 cores for a new command | learned from earlier runs, or 6G for a new command |
 | `submit` | 1 core | 1G |
 
 `--cpu` and `--mem` replace these values. `--why` says what the job is for and shows it to other agents.
 
 `run` learns from the last five good runs of the same command in the same project, in any worktree. It takes the most memory that they needed and adds 30%. The job counts for that amount. boxjobs kills the job only at twice that amount or more.
+
+The cores come from the same runs: the busiest one plus 30%, from 2 to 4. If you gave `--cpu` and the job used far less, `run` says how many would have been enough. A command that takes under 5 seconds always gets 4.
 
 If a new command needs more than 6G, boxjobs kills it once. The next run gets more.
 
