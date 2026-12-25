@@ -320,9 +320,7 @@ def groups(rows):
     for j in rows:
         if j["state"] in HELD:
             name = f"{'machine' if 'machine' in j else 'job'} {j['id']} ({j['name']})"
-            found[name] = top / SLICE / unit(j)
-            if "machine" in j:
-                found[name] = top / f"lxc.payload.{j['machine']}"
+            found[name] = control_group(j)
     return found
 
 
@@ -392,9 +390,15 @@ def show(j):
     return dict(line.split("=", 1) for line in r.stdout.splitlines())
 
 
+def control_group(j):
+    """Where the kernel counts what a job or machine uses."""
+    top = Path("/sys/fs/cgroup")
+    return top / f"lxc.payload.{j['machine']}" if "machine" in j else top / SLICE / unit(j)
+
+
 def using(j):
-    """Memory a job can't give back. Its cached files don't count, since they fill any limit."""
-    group = Path("/sys/fs/cgroup") / SLICE / unit(j)
+    """Memory it can't give back. Its cached files don't count, since they fill any limit."""
+    group = control_group(j)
     # The group is gone once the job ends, and not there yet while it starts.
     with contextlib.suppress(OSError):
         stat = (group / "memory.stat").read_text()
@@ -1269,6 +1273,17 @@ def run(a, p):
     return j["code"]
 
 
+def usage(j):
+    """What a machine really uses, since it holds its whole size until its lease ends."""
+    try:
+        text = (control_group(j) / "cpu.stat").read_text()
+    except OSError:
+        return ""
+    seconds = int(re.search(r"^usage_usec (\d+)", text, re.M)[1]) / 1e6
+    cores = seconds / max(time.time() - j["started"], 1)
+    return f", used {cores:.1f} CPU on average, {using(j) / G:.1f}G now"
+
+
 def listing(rows):
     print("ID STATE CPU MEM EXIT COMMAND")
     for j in rows:
@@ -1330,6 +1345,8 @@ def status(rows):
         size = f"{j['cpu']} CPU {j['mem'] / G:.3g}G"
         if booked(j) < j["mem"]:
             size = f"{j['cpu']} CPU {booked(j) / G:.3g}G, limit {j['mem'] / G:.3g}G"
+        if "ip" in j:
+            size += usage(j)
         who = f"thread {j['owner']}" if j["owner"] else "no thread"
         about = [f"{j['id']} {kind} {j['name']}", j["state"], size, when, who, j["why"]]
         if ORDERED.levels:
