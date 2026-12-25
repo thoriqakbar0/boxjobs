@@ -270,6 +270,23 @@ known = job(int(i) + 1)
 assert (known["expect"], known["mem"]) == (1 << 30, 3 << 30), known
 ok("run learns a size from the first run, with room to grow before it is killed")
 
+idle = "import time\ntime.sleep(6)  # " + str(time.time())
+cli("run", "--", "python3", "-c", idle)
+first = max(int(f.stem) for f in root.glob("*.json"))
+assert job(first)["cpu"] == 4, job(first)
+cli("run", "--", "python3", "-c", idle)
+assert job(first + 1)["cpu"] == 2, job(first + 1)
+r = sp.run(["boxjobs", "run", "--cpu", "3", "--", "python3", "-c", idle], **pipes)
+assert job(first + 2)["cpu"] == 3 and "--cpu 2 would have been enough" in r.stderr, r
+spin = "import os, time\nfor _ in range(3): os.fork()\nt = time.time()\n"
+spin += "while time.time() - t < 6: pass  # " + str(time.time())
+for cores in (2, 3, 4, 4):
+    given = ["--cpu", "2"] if cores == 2 else []
+    r = sp.run(["boxjobs", "run", *given, "--", "python3", "-c", spin], **pipes)
+    known = job(max(int(f.stem) for f in root.glob("*.json")))
+    assert known["cpu"] == cores and "enough" not in r.stderr, (known, r)
+ok("run learns how many cores a command needs, and grows again when it fills them")
+
 # Each has a 3G limit, so without the learned size the second would not fit beside the first.
 both = [submit(1, "python3", "-c", work, mem="3G") for _ in range(2)]
 expect(both[0], "running")
