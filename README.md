@@ -30,14 +30,14 @@ If the server is full, `run` says what the job waits for and starts it when ther
 
 ## Run a command
 
+> [!IMPORTANT]
+> `run` asks for 4 cores unless you add `--cpu`. boxjobs keeps 4 cores for the system, so a server with fewer than 8 cores can refuse the job. The message is `ask for up to 2 CPU`, or whatever number the server has to share. Add `--cpu` with that number or less.
+
 Go to your project and put `boxjobs run --` in front of the command:
 
 ```sh
 boxjobs run -- pnpm test
 ```
-
-> [!IMPORTANT]
-> `run` asks for 4 cores unless you add `--cpu`. boxjobs keeps 4 cores for the system, so a server with fewer than 8 cores can refuse the job. The message is `ask for up to 2 CPU`, or whatever number the server has to share. Add `--cpu` with that number or less.
 
 `run` shows the output as it appears and returns the exit code of the command. To cancel the job, interrupt `run`.
 
@@ -51,14 +51,14 @@ boxjobs logs "$id"      # the output so far
 boxjobs wait "$id"      # wait for the end, and return the exit code
 ```
 
+> [!CAUTION]
+> Don't put secrets in arguments or output. boxjobs saves both on disk.
+
 A job runs in the folder that you submit it from, with your `PATH` and few other variables. To pass a variable, use `env`:
 
 ```sh
 boxjobs run -- env CI=1 pnpm test
 ```
-
-> [!CAUTION]
-> Don't put secrets in arguments or output. boxjobs saves both on disk.
 
 A job stops after 2 hours. If the work takes longer, set a limit such as `--hours 5`.
 
@@ -79,6 +79,9 @@ Any port works inside the machine. To reach one from the server, use `expose`. I
 boxjobs expose my-app 3000
 ```
 
+> [!WARNING]
+> 3 days after a machine stops, boxjobs deletes it and the files inside it, such as a database. Files in the shared folder are safe. To keep the machine, add `--keep` to `up`.
+
 A machine holds its CPU and memory until its lease ends, even when it is idle. Stop it when you pause:
 
 ```sh
@@ -87,13 +90,10 @@ boxjobs renew my-app     # restart the lease from now
 boxjobs rm my-app        # delete
 ```
 
-> [!WARNING]
-> 3 days after a machine stops, boxjobs deletes it and the files inside it, such as a database. Files in the shared folder are safe. To keep the machine, add `--keep` to `up`.
-
-To start a stopped machine again, repeat the whole `up` command.
-
 > [!IMPORTANT]
 > `boxjobs up my-app` without the options starts the machine without your shared folder, and with 4 cores and 4 GiB.
+
+To start a stopped machine again, repeat the whole `up` command.
 
 ## Get a port
 
