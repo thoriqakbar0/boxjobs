@@ -2,7 +2,7 @@
 
 **Run ten coding agents on one server without them fighting over it.**
 
-Every agent thinks it has the whole server, so they all build at once and the server chokes. boxjobs gives each job its own CPU cores and a memory limit, and lines up the rest. When memory runs out, jobs are the first to go, not your agents.
+Every agent thinks it has the whole server, so they all build at once and the server chokes. boxjobs gives each job its own CPU cores and a memory limit, and lines up the rest. When memory runs out, the kernel prefers to stop jobs, not your agents.
 
 Put `boxjobs run --` in front of a command. That's it.
 
@@ -23,15 +23,18 @@ boxjobs shares out only the work that goes through it. An agent that runs `pnpm 
 
 boxjobs is the Linux counterpart of [macjobs](https://github.com/thoriqakbar0/macjobs). systemd runs the jobs and enforces their limits. [Incus](https://linuxcontainers.org/incus/) runs the machines.
 
-## Install
+- **The server already has boxjobs?** [Run your first job](#run-your-first-job).
+- **You look after the server?** [Set it up](#set-up-a-server) once.
 
-You need a server with:
+## Set up a server
+
+Do this once for each server. You need:
 
 - Ubuntu 26.04 and root access
 - more than 4 CPU cores
 - more than 12 GiB of memory
 
-boxjobs leaves 4 cores and 12 GiB to the system and shares out the rest.
+boxjobs leaves 4 cores and 12 GiB to the system and shares out the rest. `run` asks for 4 of those cores, so on a server with fewer than 8 cores, add a smaller number such as `--cpu 1`.
 
 > [!WARNING]
 > Jobs run as root with full access to the server. boxjobs shares resources between agents that you trust. It is not a security boundary.
@@ -48,8 +51,11 @@ The script makes these changes to the server:
 
 - It installs Incus.
 - It creates a private network (`10.77.0.0/24`) and a 50 GiB storage pool.
-- It adds `ufw` rules for that network.
+- If the server has `ufw`, it adds rules for that network.
 - It builds the `base` image with Node, pnpm, Docker, and build tools. The first build takes several minutes.
+- It starts boxjobs as a service, which also starts after a reboot.
+
+At the end, the script runs `boxjobs status`. The server is ready when the output starts with the size of the pool and has no line that starts with `WARNING`. To check the queue too, [run a first job](#run-your-first-job).
 
 To update, pull the new version and run the script again. Jobs and machines keep running.
 
@@ -64,7 +70,23 @@ Several agents share this server. Run heavy builds and tests with
 Run `boxjobs down NAME` when you pause. If the server is full, wait your turn.
 ```
 
+## Run your first job
+
+You need a shell as root on a server that has boxjobs. Run a small job:
+
+```console
+$ boxjobs run --cpu 1 -- nproc
+1
+boxjobs: job 7 done in 0s, needed 0.0G of 6G and 0.0 of 1 CPU
+```
+
+The `1` is the output of `nproc`, because the job sees only its own core. The last line comes from boxjobs, and its numbers can differ. `done` means that the command succeeded. `failed` means that it didn't.
+
+If the server is full, `run` says what the job waits for. The job starts when there is room. If nothing starts, look for a `WARNING` in `boxjobs status`.
+
 ## Run a command
+
+Go to your project and put `boxjobs run --` in front of the command:
 
 ```sh
 boxjobs run -- pnpm test
@@ -78,8 +100,8 @@ To queue a command and come back later, use `submit`:
 
 ```sh
 id=$(boxjobs submit --cpu 8 --mem 8G --why "unit tests" -- pnpm test)
-boxjobs logs "$id"
-boxjobs wait "$id"
+boxjobs logs "$id"      # the output so far
+boxjobs wait "$id"      # wait for the end, and return the exit code
 ```
 
 A job runs in the folder that you submit it from, with your `PATH` and few other variables. To pass a variable, use `env`:
@@ -112,10 +134,11 @@ A machine holds its CPU and memory until its lease ends, even when it is idle. S
 
 ```sh
 boxjobs down my-app      # stop, and keep the files for 3 days
-boxjobs up my-app        # start again
 boxjobs renew my-app     # restart the lease from now
 boxjobs rm my-app        # delete
 ```
+
+To start a stopped machine again, run the same `up` command with all its options. Without them, the machine gets 4 cores, 4 GiB, and no shared folder.
 
 ## Get a port
 
