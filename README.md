@@ -4,25 +4,28 @@
 
 Every agent thinks it has the whole server, so they all build at once and the server chokes. boxjobs gives each job its own CPU cores and a memory limit. When the server is full, the next job waits its turn. When memory runs out, the kernel prefers to stop jobs, not your agents.
 
-Put `boxjobs run --` in front of a command. That's it.
-
 boxjobs also starts [small Linux machines](#get-your-own-machine) for work that needs its own Docker or database, and hands out [port numbers](#get-a-port) that don't clash.
 
 If your server already has boxjobs, [run your first job](#run-your-first-job). If not, [set up the server](#set-up-a-server) first.
 
 ## Run your first job
 
-You need a shell as root on the server. `nproc` prints how many cores a command can see. This is what it prints on a 40-core server, first without boxjobs and then as a job with one core:
+Open a root shell on a server that already runs boxjobs.
+
+> [!CAUTION]
+> Jobs run as root. Run only commands you trust. Keep secrets out of arguments and output because boxjobs saves both on disk.
+
+Run `nproc` to see how many CPU cores a command can use. Then ask boxjobs for one core. For this test in a small container, we set aside less CPU and memory for the system.
 
 ```console
 $ nproc
-40
+3
 $ boxjobs run --cpu 1 -- nproc
 1
-boxjobs: job 7 done in 0s, needed 0.0G of 6G and 0.0 of 1 CPU
+boxjobs: job 25 done in 0s, needed 0.0G of 2.5G and 0.0 of 1 CPU
 ```
 
-The job sees only its own core. No other job gets that core until this job ends.
+The first number depends on your server. On a 40-core server you might see `40`. The job prints `1` because boxjobs reserves one core for it until it finishes.
 
 The last line comes from boxjobs. `done` means that the command succeeded, and `failed` means that it didn't. Your job number and memory limit can differ.
 
@@ -51,9 +54,6 @@ boxjobs logs "$id"      # the output so far
 boxjobs wait "$id"      # wait for the end, and return the exit code
 ```
 
-> [!CAUTION]
-> Don't put secrets in arguments or output. boxjobs saves both on disk.
-
 A job runs in the folder that you submit it from, with your `PATH` and few other variables. To pass a variable, use `env`:
 
 ```sh
@@ -66,12 +66,15 @@ A job stops after 2 hours. If the work takes longer, set a limit such as `--hour
 
 A machine is a small Linux system for work that needs its own Docker or database. It takes CPU and memory from the same pool as jobs.
 
+> [!WARNING]
+> After a machine has been stopped for 3 days, boxjobs deletes it and the files inside it, including databases. Add `--keep` to `up` to prevent automatic deletion.
+
+The example shares your current folder with the machine at the same path. Files in that folder stay on the server when boxjobs deletes the machine.
+
 ```sh
 boxjobs up my-app --cpu 4 --mem 8G --hours 8 --mount "$PWD" --why "API work"
 incus exec my-app --cwd "$PWD" -- pnpm dev
 ```
-
-`--mount "$PWD"` shares your current folder with the machine.
 
 Any port works inside the machine. To reach one from the server, use `expose`. It prints the port on the server:
 
@@ -79,21 +82,17 @@ Any port works inside the machine. To reach one from the server, use `expose`. I
 boxjobs expose my-app 3000
 ```
 
-> [!WARNING]
-> 3 days after a machine stops, boxjobs deletes it and the files inside it, such as a database. Files in the shared folder are safe. To keep the machine, add `--keep` to `up`.
+### Renew, stop, or delete a machine
 
-A machine holds its CPU and memory until its lease ends, even when it is idle. Stop it when you pause:
+A running machine holds its CPU and memory even when idle. Choose the action you need.
 
-```sh
-boxjobs down my-app      # stop, and keep the files for 3 days
-boxjobs renew my-app     # restart the lease from now
-boxjobs rm my-app        # delete
-```
+| To do this | Run this |
+| --- | --- |
+| Reset a running machine’s lease to 8 hours from now | `boxjobs renew my-app` |
+| Stop the machine and free its CPU and memory | `boxjobs down my-app` |
+| Permanently delete the machine and its files, even if it’s running | `boxjobs rm my-app` |
 
-> [!IMPORTANT]
-> `boxjobs up my-app` without the options starts the machine without your shared folder, and with 4 cores and 4 GiB.
-
-To start a stopped machine again, repeat the whole `up` command.
+To restart a stopped machine, repeat the full `up` command from the same folder. If you run only `boxjobs up my-app`, the machine starts without the shared folder and uses the defaults of 4 cores and 4 GiB.
 
 ## Get a port
 
@@ -128,21 +127,21 @@ boxjobs leaves 4 cores and 12 GiB to the system and shares out the rest. With fe
 > [!WARNING]
 > Jobs run as root with full access to the server. boxjobs shares resources between agents that you trust. It is not a security boundary.
 
-Run these commands on the server:
-
-```sh
-git clone https://github.com/thoriqakbar0/boxjobs
-cd boxjobs
-./install.sh
-```
-
-The script makes these changes to the server:
+Before you run `install.sh`, check what it changes on the server.
 
 - It installs Incus.
 - It creates a private network (`10.77.0.0/24`) and a 50 GiB storage pool.
 - If the server has `ufw`, it adds rules for that network.
 - It builds the `base` image with Node, pnpm, Docker, and build tools. The first build takes several minutes.
 - It starts boxjobs as a service, which also starts after a reboot.
+
+Run these commands on the server.
+
+```sh
+git clone https://github.com/thoriqakbar0/boxjobs
+cd boxjobs
+./install.sh
+```
 
 At the end, the script runs `boxjobs status`. The server is ready when the output starts with the size of the pool and has no line that starts with `WARNING`. To check the queue too, [run a first job](#run-your-first-job).
 
