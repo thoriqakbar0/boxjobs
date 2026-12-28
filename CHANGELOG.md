@@ -32,3 +32,4 @@
 - Fixed `boxjobs status` failing for everyone when a job's `--why` or folder wasn't valid UTF-8.
 - One job or machine stuck at its own memory limit no longer makes the others wait. `boxjobs status` names it.
 - Added an order of projects in `/etc/boxjobs.json`. Waiting work of a higher project starts first, and other work gets its turn after 30 minutes at most, except before the first project. `boxjobs status` shows each job's level.
+- `boxjobs run` now learns how many CPU cores a command needs, from 2 to 4, instead of always taking 4. With `--cpu`, it says when fewer would have been enough.

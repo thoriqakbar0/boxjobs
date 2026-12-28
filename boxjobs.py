@@ -47,6 +47,8 @@ DISKS = {
 SELF = "/usr/local/bin/boxjobs"
 # The limit `run` gives a command it hasn't seen finish.
 UNKNOWN = 6 * G
+# The cores `run` gives a command it hasn't timed, and the most it picks by itself.
+USUAL = 4
 # Memory kept free on top of what running jobs are expected to need, in case they grow.
 FLOOR = 2 * G
 # New jobs wait while every task was stuck on one of these for this percent of the last minute.
@@ -410,6 +412,20 @@ def learned(rows, key):
         return None
     most = max(r["needed"] for r in runs[-5:]) * 1.3
     return max(2, math.ceil(most / (G / 4))) * G // 4
+
+
+def enough(runs):
+    """Cores that would have been enough for these runs, or None if all were too short to tell."""
+    timed = [(r["cpu_seconds"], r["ended"] - r["started"]) for r in runs if "cpu_seconds" in r]
+    busy = [cpu / seconds for cpu, seconds in timed if seconds >= 5]
+    # A job held to 2 cores that fills them gets a third the next time, so this can grow again.
+    return max(2, math.ceil(max(busy) * 1.3)) if busy else None
+
+
+def learned_cpu(rows, key):
+    """Cores to give a command, from its last five good runs."""
+    runs = [r for r in rows if r.get("key") == key and r["code"] == 0]
+    return min(enough(runs[-5:]) or USUAL, USUAL, len(CORES))
 
 
 def booked(j):
@@ -1109,7 +1125,7 @@ def size_options(q, cpu, mem):
 def job_parsers(sub):
     run = sub.add_parser("run", help="run a command, show its output and return its exit code")
     later = sub.add_parser("submit", help="queue a command and print its ID")
-    run.add_argument("--cpu", type=int, default=4, help="CPU cores (default 4)")
+    run.add_argument("--cpu", type=int, help="CPU cores (default: chosen from earlier runs)")
     run.add_argument("--mem", type=memory, help="memory limit (default: chosen from earlier runs)")
     run.add_argument("--why", default="", help="what it is for, shown to other agents")
     size_options(later, 1, 1)
@@ -1185,7 +1201,10 @@ def enqueue(a, rows, p):
     if not argv or not argv[0]:
         p.error("give a command after --")
     key = same_work(argv)
-    expect = learned([r for r in rows if "code" in r], key)
+    ended = [r for r in rows if "code" in r]
+    expect = learned(ended, key)
+    if a.cpu is None:
+        a.cpu = learned_cpu(ended, key)
     if a.mem is None:
         a.mem = min(max(2 * expect, expect + 2 * G) if expect else UNKNOWN, RAM)
     extra = {"key": key}
@@ -1254,6 +1273,7 @@ def run(a, p):
         signal.signal(s, stop)
     # Held back until the job's ID is known, or nothing could cancel it.
     signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    asked = a.cpu
     with queue():
         i = enqueue(a, jobs(), p)["id"]
     try:
@@ -1266,6 +1286,9 @@ def run(a, p):
             if "code" not in j:
                 cancel(j)
     tell(used(j))
+    fewer = enough([j]) if asked and j["code"] == 0 else None
+    if fewer and fewer < asked:
+        tell(f"--cpu {fewer} would have been enough. Without --cpu, boxjobs picks the number")
     return j["code"]
 
 
