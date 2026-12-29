@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import subprocess as sp
 import tempfile
@@ -83,6 +84,10 @@ try:
                 time.sleep(0.25)
         assert body == m + "\n", body
     ok("both use port 3000 at once and are reachable on different server ports")
+
+    used = re.search(rf"{A} .*, used (\d+\.\d) CPU on average, (\d+\.\d)G now", cli("status"))
+    assert used and 0 <= float(used[1]) <= 4 and 0 < float(used[2]) <= 4, cli("status")
+    ok("status shows what a running machine really uses")
 
     assert "thread-a" in cli("down", A, code=1, thread="thread-b")
     assert state(A) == "Running"
