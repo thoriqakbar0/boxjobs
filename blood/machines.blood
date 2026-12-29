@@ -1,0 +1,241 @@
+/// Incus machines that hold a reservation in the queue for as long as they run.
+namespace boxjobs
+
+/// A machine's disk limit counts the 1.5 GiB base image too.
+const DISK: u64 = 20 * G
+/// Stopped machines are deleted after this long, unless started with `--keep`.
+const IDLE: f64 = 3.0 * 86_400.0
+/// A machine that has no address after this many seconds has failed to start.
+const BOOT: f64 = 180.0
+pub const POOL_FOLDER: str = "/var/lib/incus/storage-pools/default"
+
+/// The parts of `incus list` used here. Incus sends null for much of it while a machine is
+/// being created, deleted or started.
+@derive(std.Json)
+pub struct Machine {
+    name: str
+    status: str
+    config: Option<Map<str, str>> = .None
+    devices: Option<Map<str, Map<str, str>>> = .None
+    expanded_devices: Option<Map<str, Map<str, str>>> = .None
+    last_used_at: Option<str> = .None
+    state: Option<Live> = .None
+}
+
+@derive(std.Json)
+struct Live {
+    network: Option<Map<str, Network>> = .None
+    disk: Option<Map<str, Usage>> = .None
+}
+
+@derive(std.Json)
+struct Network { addresses: Option<Vec<Address>> = .None }
+
+@derive(std.Json)
+struct Address { family: str, address: str }
+
+@derive(Copy, std.Json)
+struct Usage { usage: i64 }
+
+pub fn Machine.setting(m: Machine, key: str) -> Option<str> { m.config?.lookup(key) }
+
+pub fn Machine.owner(m: Machine) -> Text { Text.of(m.setting("user.owner") ?? "") }
+
+pub fn Machine.has_device(m: Machine, name: str) -> bool {
+    if m.devices is .Some(d) { d.contains(name) } else { false }
+}
+
+/// Bytes used beyond the base image, which all machines share.
+pub fn Machine.usage(m: Machine) -> Option<i64> { .Some(m.state?.disk?.lookup("root")?.usage) }
+
+pub fn Machine.disk_limit(m: Machine) -> Option<str> { m.expanded_devices?.lookup("root")?.lookup("size") }
+
+fn Machine.address(m: Machine) -> Option<str> {
+    for a in m.state?.network?.lookup("eth0")?.addresses? {
+        if a.family == "inet" { return .Some(a.address.clone()) }
+    }
+    .None
+}
+
+/// When a sweep first saw it stopped, or nothing if it has been started since.
+fn Machine.stopped_at(m: Machine) -> Option<f64> fails { Say } {
+    let since = m.setting("user.stopped") ?? ""
+    if since.is_empty() { return .None }
+    let at = std.num.parse_f64(since) ?? { fail Say { text: "${m.name}: can't read user.stopped" } }
+    let used = timestamp(m.last_used_at ?? "") ?? { fail Say { text: "${m.name}: can't read last_used_at" } }
+    if at > used { .Some(at) } else { .None }
+}
+
+/// Say what happens to its files after it stops.
+pub fn Machine.fate(m: Machine) -> str fails { Say } {
+    if (m.setting("user.cleanup") ?? "") != "auto" { return "files kept" }
+    if m.status == "Stopped" && m.stopped_at()? is .Some(at) {
+        return "files deleted after ${clock(at + IDLE)}"
+    }
+    "files deleted 3 days after it stops"
+}
+
+fn attempt(args: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["/usr/bin/incus"]
+    for a in args { argv.push(a.clone()) }
+    exec_str(argv)?
+}
+
+pub fn incus(args: Vec<str>) -> str needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    let r = attempt(args)?
+    if r.code != 0 { fail Say { text: "incus ${args[0]}: ${r.err.trim()}" } }
+    r.out
+}
+
+/// Every machine, by name.
+pub fn machines() -> Vec<Machine> needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    let found = parse<Vec<Machine>>("incus list", incus(["list", "--format=json"])?)?
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    found
+}
+
+/// Leave out machines being created or deleted. Incus lists those as Error, without details.
+pub fn settled() -> Vec<Machine> needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    [m.clone() for m in machines()? if m.config is .Some(_)]
+}
+
+pub fn find_machine(name: str) -> Option<Machine> needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    for m in machines()? {
+        if m.name == name { return .Some(m.clone()) }
+    }
+    .None
+}
+
+pub fn get_machine(name: str) -> Machine needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    find_machine(name)? ?? { fail Say { text: "Unknown machine $name" } }
+}
+
+/// Failures are ignored, because it may be stopped already.
+pub fn stop_machine(name: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    if attempt(["stop", name.clone(), "--timeout=15"])?.code != 0 {
+        let _ = attempt(["stop", name.clone(), "--force"])?
+    }
+}
+
+pub fn configure(name: str, keep: bool, disk: Option<u64>) needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    if keep { let _ = incus(["config", "set", name.clone(), "user.cleanup=never"])? }
+    if disk is .Some(size) && size > 0 {
+        let change = if get_machine(name)?.has_device("root") { "set" } else { "override" }
+        let _ = incus(["config", "device", change, name.clone(), "root", "size=$size"])?
+    }
+}
+
+/// Repair disk accounting. Deleting a machine can break it, and then no limit is enforced.
+fn recount() needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    let broken = for line in quota(["status", POOL_FOLDER])?.lines() {
+        let at = line.find("Inconsistent:") ?? { continue }
+        if line[at + 13..].trim().starts_with("yes") { break true }
+    } else { false }
+    if broken { let _ = quota(["rescan", "-w", POOL_FOLDER])? }
+}
+
+fn quota(args: Vec<str>) -> str needs { std.sys.Process } fails { Say, std.sys.IoError } {
+    let argv: Vec<str> = ["/usr/bin/btrfs", "quota"]
+    for a in args { argv.push(a.clone()) }
+    let r = exec_str(argv)?
+    if r.code != 0 { fail Say { text: "btrfs quota ${args[0]}: ${r.err.trim()}" } }
+    r.out
+}
+
+/// Delete machines that have been stopped for too long. Only touches ones `up` marked.
+pub fn sweep() needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Say, std.sys.IoError } {
+    {
+        let queue = lock()?
+        defer std.sys.Fs.close_quiet(move queue)
+        let rows = jobs()?
+        for m in settled()? {
+            let auto = (m.setting("user.cleanup") ?? "") == "auto"
+            if m.status != "Stopped" || !auto || lease(rows, m.name) is .Some(_) { continue }
+            if m.stopped_at()? is .Some(at) {
+                if now() - at <= IDLE { continue }
+                let _ = incus(["delete", m.name.clone()])?
+                forget_ports(m.name)?
+                say("deleted ${m.name}, stopped since ${clock(at)}")?
+            } else {
+                let stamp = std.text.fmt_f64_fixed_ties_even(now(), 0)
+                let _ = incus(["config", "set", m.name.clone(), "user.stopped=$stamp"])?
+            }
+        }
+    }
+    recount()?
+}
+
+pub fn Job.stopping(j: Job) -> bool { j.state is .Cancelling || j.ending is .Some(_) }
+
+/// The job that holds this machine open, if any.
+pub fn lease(rows: Vec<Job>, name: str) -> Option<Job> {
+    for j in rows {
+        if (j.machine ?? "") == name && j.code is .None { return .Some(j.clone()) }
+    }
+    .None
+}
+
+/// Hold a machine open until its lease ends. Runs inside the job's unit.
+pub fn run_machine(id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Say, std.sys.IoError } {
+    let j = read(id)?
+    let .Some(name) = j.machine else { fail Say { text: "Job $id is not a machine" } }
+    if find_machine(name)? is .None {
+        let disk = j.disk ?? 0
+        let size = "root,size=${if disk > 0 { disk } else { DISK }}"
+        let _ = incus(["init", "base", name.clone(), "-c", "user.owner=${j.owner.shown()}", "-d", size])?
+    }
+    if get_machine(name)?.setting("user.cleanup") is .None {
+        let _ = incus(["config", "set", name.clone(), "user.cleanup=auto"])?
+    }
+    configure(name, j.keep ?? false, j.disk)?
+    let pins: Vec<str> = if j.cores is .Some(cores) { ["$c-$c" for c in cores] } else { [] }
+    let cpu = "limits.cpu=${std.text.join(pins, ",")}"
+    let _ = incus(["config", "set", name.clone(), cpu, "limits.memory=${j.mem}"])?
+    // Left from the last start, if any.
+    let _ = attempt(["config", "device", "remove", name.clone(), "work"])?
+    let _ = incus(["start", name.clone()])?
+    let ip = wait_for_address(name, std.num.min(j.until ?? std.f64.MAX, now() + BOOT))?
+    // An address comes up before services such as Docker do.
+    let _ = attempt(["exec", name.clone(), "--", "timeout", "60", "systemctl", "is-system-running", "--wait"])?
+    if j.mount is .Some(mount) && !mount.is_empty() {
+        // Attached after boot, or the machine's own /tmp would hide folders under it.
+        let folder = std.text.from_utf8_slice(mount.bytes) ?? { fail Say { text: "${mount.shown()} is not UTF-8" } }
+        let _ = incus(["config", "device", "add", name.clone(), "work", "disk", "source=$folder", "path=$folder", "shift=true"])?
+    }
+    {
+        let queue = lock()?
+        defer std.sys.Fs.close_quiet(move queue)
+        let fresh = read(id)?
+        fresh.ip = .Some(ip)
+        fresh.save()?
+    }
+    while get_machine(name)?.status == "Running" {
+        if lease_over(id)? {
+            say("lease ended; ${get_machine(name)?.fate()?}, run `boxjobs up` to continue")?
+            return stop_machine(name)?
+        }
+        std.sys.Clock.sleep(std.time.millis(5000))
+    }
+}
+
+fn wait_for_address(name: str, deadline: f64) -> str needs { std.sys.Clock, std.sys.Process } fails { Say, std.sys.IoError } {
+    loop {
+        let m = get_machine(name)?
+        if m.address() is .Some(ip) { return ip }
+        if m.status != "Running" { fail Say { text: "$name stopped while it was starting" } }
+        if now() > deadline { fail Say { text: "$name got no network address in time" } }
+        pause()
+    }
+}
+
+/// Whether the lease has ended. Decided under the lock, so `renew` and `up` can't promise more time.
+fn lease_over(id: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let j = read(id)?
+    if now() >= (j.until ?? 0.0) {
+        j.ending = .Some(true)
+        j.save()?
+    }
+    j.ending is .Some(_)
+}

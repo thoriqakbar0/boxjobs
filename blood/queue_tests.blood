@@ -1,0 +1,243 @@
+/// The queue on a pretend server: 4 cores and 8G to share, and units that do what a test says.
+namespace boxjobs
+
+struct World {
+    units: Map<u64, Unit>
+    memory: Map<u64, u64>
+    stuck: f64
+    free: i64
+    refuses: bool
+    stops: u64
+}
+
+/// What a test changes on the pretend server.
+service Server {
+    fn set_unit(id: u64, unit: Unit);
+    fn set_memory(id: u64, bytes: u64);
+    fn set_free(bytes: i64);
+    fn set_stuck(percent: f64);
+    fn set_refuses(on: bool);
+    fn stops() -> u64;
+}
+
+fn quiet() -> World {
+    World { units: Map.new(), memory: Map.new(), stuck: 0.0, free: (8 * G).to_i64(), refuses: false, stops: 0 }
+}
+
+layer Pretend: Gauges, Units, Server {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(quiet())
+
+    fn pool() -> Pool { Pool { first: 4, cores: 4, ram: 8 * G } }
+    fn pressure(field: str) -> Map<str, f64> {
+        let found: Map<str, f64> = Map.new()
+        let v = std.sync.Shared.with_mutex<World, f64>(world, |mut w: World| { w.stuck })
+        found.insert("io", if field == "avg60" { v } else { 0.0 })
+        found
+    }
+    fn using(id: u64) -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.memory.lookup(id) ?? 0 })
+    }
+    fn available(_running: Vec<u64>) -> i64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<World, i64>(world, |mut w: World| { w.free })
+    }
+
+    fn show(id: u64) -> Unit fails { Say, std.sys.IoError } {
+        std.sync.Shared.with_mutex<World, Unit>(world, |mut w: World| { w.units.lookup(id) ?? Unit { gone: true } })
+    }
+    fn start(j: Job) -> Option<str> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<World, Option<str>>(world, |mut w: World| {
+            if w.refuses { return .Some("no such folder") }
+            w.units.insert(j.id, Unit {})
+            .None
+        })
+    }
+    fn stop(id: u64, _wait: bool) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.stops += 1
+            w.units.insert(id, Unit { stopped: true })
+        })
+    }
+    fn forget(id: u64) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { let _ = w.units.remove(id) })
+    }
+
+    fn set_unit(id: u64, unit: Unit) {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.units.insert(id, unit) })
+    }
+    fn set_memory(id: u64, bytes: u64) {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.memory.insert(id, bytes) })
+    }
+    fn set_free(bytes: i64) { std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.free = bytes }) }
+    fn set_stuck(percent: f64) { std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.stuck = percent }) }
+    fn set_refuses(on: bool) { std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| { w.refuses = on }) }
+    fn stops() -> u64 { std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| { w.stops }) }
+}
+
+/// Save a queued job that asks for some cores and gigabytes.
+fn queue_up(id: u64, cpu: u64, size: u64) -> Job needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(ROOT)?
+    let j = draft(Text.of("sh"), size * G)
+    j.id = id
+    j.cpu = cpu
+    j.save()?
+    touch(flag())?
+    j
+}
+
+fn look() needs { Gauges, Units, std.sys.Clock, std.sys.Fs } fails { Say, std.sys.IoError } {
+    let done: Set<u64> = Set.new()
+    tick(mut done)?
+}
+
+/// Every job's state in order, such as `running queued`.
+fn states() -> str needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    std.text.join([j.state.name() for j in jobs()?], " ")
+}
+
+fn wait_for(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(seconds * 1000)) }
+
+test "jobs start in order and a large one is not passed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        let _ = queue_up(1, 3, 1)?
+        let _ = queue_up(2, 4, 1)?
+        let _ = queue_up(3, 1, 1)?
+        look()?
+        assert states()? == "running queued queued"
+        assert read(1)?.cores == .Some([4, 5, 6])
+        Server.set_unit(1, Unit { exit: .Some(0) })
+        look()?
+        assert states()? == "done running queued"
+        assert read(1)?.code == .Some(0)
+    }
+}
+
+test "a job that can never fit is passed after a minute" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        let _ = queue_up(1, 1, 7)?
+        let _ = queue_up(2, 1, 1)?
+        Server.set_free((4 * G).to_i64())
+        look()?
+        assert states()? == "queued queued"
+        wait_for(61)
+        look()?
+        assert states()? == "queued running"
+        Server.set_free((8 * G).to_i64())
+        look()?
+        assert states()? == "running running"
+    }
+}
+
+test "a stuck server holds jobs, but not for ever" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        let _ = queue_up(1, 1, 1)?
+        Server.set_stuck(50.0)
+        look()?
+        // Nothing else runs, so holding it would not help.
+        assert states()? == "running"
+        let _ = queue_up(2, 1, 1)?
+        look()?
+        assert states()? == "running queued"
+        wait_for(601)
+        look()?
+        assert states()? == "running running"
+    }
+}
+
+test "only three browser jobs run at once, and others pass them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        for id in 1u64..=4 {
+            let j = queue_up(id, 0, 1)?
+            j.kind = .Some("browser")
+            j.save()?
+        }
+        let _ = queue_up(5, 1, 1)?
+        look()?
+        assert states()? == "running running running queued running"
+    }
+}
+
+test "memory a job needs beyond its estimate is booked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        let j = queue_up(1, 1, 8)?
+        j.expect = .Some(G)
+        j.save()?
+        look()?
+        Server.set_memory(1, 5 * G)
+        let _ = queue_up(2, 1, 4)?
+        look()?
+        assert states()? == "running queued"
+        assert read(1)?.needed == .Some(5 * G)
+    }
+}
+
+test "a job over its memory limit says so and ends with 137" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        let _ = queue_up(1, 1, 2)?
+        look()?
+        Server.set_unit(1, Unit { exit: .Some(143), starved: true })
+        look()?
+        let j = read(1)?
+        assert j.code == .Some(137) && j.state is .Failed && j.needed == .Some(2 * G)
+        assert std.sys.Fs.read_text(log_path(1))? == "boxjobs: killed for going over its 2G memory limit\n"
+    }
+}
+
+test "a restarted dispatcher picks up every job where it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        // Saved as starting, but the dispatcher died before it made the unit.
+        let j = queue_up(1, 1, 1)?
+        j.state = .Starting
+        j.save()?
+        // Its unit was stopped, but the dispatcher died before it saved the end.
+        let k = queue_up(2, 1, 1)?
+        k.state = .Running
+        k.result = .Some(3)
+        k.save()?
+        // The server restarted, so its unit is gone.
+        let l = queue_up(3, 1, 1)?
+        l.state = .Running
+        l.save()?
+        look()?
+        assert states()? == "running failed failed"
+        assert read(2)?.code == .Some(3) && read(3)?.code == .Some(125)
+    }
+}
+
+test "a cancelled job is stopped before it ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        let _ = queue_up(1, 1, 1)?
+        look()?
+        let j = read(1)?
+        j.cancel()?
+        look()?
+        assert states()? == "cancelling" && Server.stops() == 1
+        look()?
+        assert states()? == "cancelled" && read(1)?.code == .Some(130)
+        look()?
+        assert !std.sys.Fs.exists(flag())?
+    }
+}
+
+test "a job that can't start fails with 126" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pretend } {
+        let _ = queue_up(1, 1, 1)?
+        Server.set_refuses(true)
+        look()?
+        assert read(1)?.code == .Some(126)
+        assert std.sys.Fs.read_text(log_path(1))? == "boxjobs: no such folder\n"
+    }
+}
+
+test "learns a size from the last five runs" {
+    let rows: Vec<Job> = []
+    for size in [40u64, 1, 2, 3, 1, 1] {
+        let j = draft(Text.of("sh"), 50 * G)
+        j.key = .Some("k")
+        j.code = .Some(0)
+        j.needed = .Some(size * G)
+        rows.push(j)
+    }
+    // 3G and 30% more, rounded up to a quarter. The first run is too old to count.
+    assert learned(rows, "k") == .Some(4 * G)
+    assert learned(rows, "other") is .None
+}

@@ -1,0 +1,82 @@
+/// The command line against `src/cli-cases.jsonl`, which records what Python's argparse did.
+namespace boxjobs
+
+/// The arguments and options Python read. A line has only the ones its command uses.
+@derive(std.Json)
+struct Understood {
+    action: str
+    argv: Option<Vec<Text>> = .None
+    cpu: Option<i64> = .None
+    mem: Option<u64> = .None
+    kind: Option<str> = .None
+    why: Option<Text> = .None
+    id: Option<i64> = .None
+    force: Option<bool> = .None
+    mount: Option<Text> = .None
+    disk: Option<u64> = .None
+    keep: Option<bool> = .None
+    hours: Option<f64> = .None
+    name: Option<str> = .None
+    port: Option<i64> = .None
+    service: Option<Text> = .None
+}
+
+@derive(std.Json)
+struct Case {
+    args: Vec<Text>
+    code: Option<i64> = .None
+    out: Option<Text> = .None
+    err: Option<Text> = .None
+    ok: Option<Understood> = .None
+}
+
+fn matches(a: Args, want: Understood) -> bool {
+    a.action == want.action && a.argv == (want.argv ?? a.argv) && a.cpu == (want.cpu ?? a.cpu) && a.mem == want.mem_or(a)
+        && a.kind == want.kind && a.why == (want.why ?? a.why) && a.id == (want.id ?? a.id)
+        && a.force == (want.force ?? a.force) && a.mount == want.mount && a.disk == want.disk
+        && a.keep == (want.keep ?? a.keep) && a.hours == (want.hours ?? a.hours) && a.name == (want.name ?? a.name)
+        && a.port == (want.port ?? a.port) && a.service == (want.service ?? a.service)
+}
+
+/// Only some commands have a memory option. For `run`, nothing means that it chooses.
+fn Understood.mem_or(u: Understood, a: Args) -> Option<u64> {
+    if u.mem is .None && a.action != "run" { a.mem } else { u.mem }
+}
+
+fn agrees(case: Case) -> bool {
+    try {
+        let a = parse_args(case.args)?
+        if case.ok is .Some(want) { matches(a, want) } else { false }
+    } catch {
+        HelpWanted { page } => case.code == .Some(0) && case.out == .Some(Text.of(help(page))),
+        Misuse { command, problem } =>
+            case.code == .Some(2) && case.err == .Some(Text.of("${complaint(command, problem)}\n")),
+    }
+}
+
+test "agrees with argparse" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let wrong: Vec<str> = []
+        let text = std.sys.Fs.read_text("../src/cli-cases.jsonl")?
+        for line in text.lines() {
+            let case = std.json.decode<Case>(line)?
+            if !agrees(case) { wrong.push(line.clone()) }
+            count += 1
+        }
+        assert std.text.join(wrong, "\n") == "" && count > 70
+    }
+}
+
+test "help is the same as in the other versions" {
+    provide { std.sys.Host } {
+        // A raw string starts on the line after its quotes.
+        assert HELP == "\n${std.sys.Fs.read_text("../src/help.txt")?}"
+    }
+}
+
+test "names a command like Path.name" {
+    for (path, want) in [("/usr/bin/env", "env"), ("a/", "a"), ("a/.", "a"), ("./", ""), ("/", ""), ("..", ".."), ("a//b//", "b")] {
+        assert base_name(Text.of(path)) == Text.of(want)
+    }
+}

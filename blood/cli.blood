@@ -1,0 +1,350 @@
+/// Reads the command line by the same rules as Python's argparse, which agents' scripts rely on.
+namespace boxjobs
+
+/// Every option and argument. Each command uses some of them.
+pub struct Args {
+    action: str
+    argv: Vec<Text> = Vec.new()
+    cpu: i64 = 1
+    /// Nothing if `run` should choose it.
+    mem: Option<u64> = .Some(G)
+    kind: Option<str> = .None
+    why: Text = Text.of("")
+    id: i64 = 0
+    force: bool = false
+    mount: Option<Text> = .None
+    disk: Option<u64> = .None
+    keep: bool = false
+    hours: f64 = 8.0
+    name: str = ""
+    port: i64 = 0
+    service: Text = Text.of("web")
+}
+
+/// Someone asked for this page of the help.
+pub struct HelpWanted { page: str }
+
+/// A wrong command line: the command to show the usage of, and what was wrong.
+pub struct Misuse { command: str, problem: str }
+
+struct Command { name: str, options: Vec<str>, arguments: Vec<str> }
+
+fn commands() -> Vec<Command> {
+    [
+        Command { name: "run", options: ["--cpu", "--mem", "--why", "--kind"], arguments: ["argv"] },
+        Command { name: "submit", options: ["--cpu", "--mem", "--why", "--kind"], arguments: ["argv"] },
+        Command { name: "wait", options: [], arguments: ["id"] },
+        Command { name: "logs", options: [], arguments: ["id"] },
+        Command { name: "cancel", options: ["--force"], arguments: ["id"] },
+        Command {
+            name: "up",
+            options: ["--cpu", "--mem", "--why", "--mount", "--disk", "--keep", "--hours", "--force"],
+            arguments: ["name"],
+        },
+        Command { name: "renew", options: ["--hours", "--force"], arguments: ["name"] },
+        Command { name: "down", options: ["--force"], arguments: ["name"] },
+        Command { name: "rm", options: ["--force"], arguments: ["name"] },
+        Command { name: "expose", options: ["--force"], arguments: ["name", "port"] },
+        Command { name: "port", options: [], arguments: ["service"] },
+        Command { name: "ports", options: [], arguments: [] },
+        Command { name: "disk", options: [], arguments: [] },
+        Command { name: "list", options: [], arguments: [] },
+        Command { name: "status", options: [], arguments: [] },
+    ]
+}
+
+pub fn help(name: str) -> str {
+    let title = "===== $name\n"
+    let from = (HELP.find(title) ?? 0) + title.len()
+    let end = HELP.find_from("===== ", from) ?? HELP.len()
+    HELP[from..end].clone()
+}
+
+/// What to print on stderr for a wrong command line.
+pub fn complaint(name: str, problem: str) -> str {
+    let program = if name == "boxjobs" { "boxjobs" } else { "boxjobs $name" }
+    let page = help(name)
+    let usage = page[..page.find("\n\n") ?? page.len()].clone()
+    "$usage\n$program: error: $problem"
+}
+
+/// What a word on the command line is.
+enum Word {
+    Argument
+    /// The options it could mean, and the text after `=`.
+    Option { found: Vec<str>, value: Option<Text> }
+}
+
+fn has_space(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == ' ' { return true }
+    }
+    false
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn classify(word: Text, options: Vec<str>) -> Word {
+    let bytes = word.bytes.view_of()
+    if bytes.len() < 2 || bytes[0] != '-' { return .Argument }
+    let all: Vec<str> = ["-h", "--help"]
+    for o in options { all.push(o.clone()) }
+
+    let equals = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == '=' {
+            equals = i
+            break
+        }
+    }
+    let flag = bytes[..equals]
+    let value: Option<Text> = if equals < bytes.len() { .Some(Text.from(bytes[equals + 1..])) } else { .None }
+    for o in all {
+        if std.bytes.eq(o, bytes) { return .Option { found: [o.clone()], value: .None } }
+        if std.bytes.eq(o, flag) { return .Option { found: [o.clone()], value } }
+    }
+    let close = [o.clone() for o in all
+        if std.bytes.starts_with(o, flag) || (o == "-h" && std.bytes.starts_with(bytes, "-h"))]
+    let first = if bytes[1] == '.' && bytes.len() > 2 { bytes[2] } else { bytes[1] }
+    if close.is_empty() && (is_digit(first) || has_space(bytes)) { return .Argument }
+    .Option { found: close, value }
+}
+
+/// Drop what Python's `int` and `float` ignore: outer spaces and single underscores in digits.
+fn plain_number(value: Text) -> Option<str> {
+    let text = (std.text.from_utf8_slice(value.bytes) ?? { return .None }).trim()
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) != '_' { continue }
+        if i == 0 || i + 1 == n || !is_digit(text.byte(i - 1)) || !is_digit(text.byte(i + 1)) { return .None }
+    }
+    .Some(text.replace("_", ""))
+}
+
+fn whole(value: Text) -> i64 fails { Say } {
+    let bad = "invalid int value: ${quoted(value)}"
+    let .Some(text) = plain_number(value) else { fail Say { text: bad } }
+    let signed = text.starts_with("-")
+    let digits = if signed || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() || !all_digits(digits) { fail Say { text: bad } }
+    // Nothing here is near the limit, so a larger number only needs to stay too large.
+    let size = std.num.parse_i64(digits) ?? std.i64.MAX
+    if signed { -size } else { size }
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn read_hours(value: Text) -> f64 fails { Say } {
+    if plain_number(value) is .Some(text) {
+        let digits = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+        let hours = std.num.parse_f64(digits) ?? std.f64.INFINITY
+        // An endless lease can't be saved or shown as a date.
+        if hours.is_finite() { return hours }
+    }
+    fail Say { text: "invalid float value: ${quoted(value)}" }
+}
+
+fn read_memory(value: Text) -> u64 fails { Say } {
+    let bad = "use bytes or a binary suffix like 512M or 4G"
+    let text = std.text.from_utf8_slice(value.bytes) ?? ""
+    if text.is_empty() { fail Say { text: bad } }
+    let end = text.len()
+    let unit: u64 = match text.byte(end - 1) {
+        'K' | 'k' => 1024,
+        'M' | 'm' => 1024 * 1024,
+        'G' | 'g' => G,
+        'T' | 't' => 1024 * G,
+        _ => 1,
+    }
+    if unit > 1 { end -= 1 }
+    let digits = text[..end].clone()
+    if digits.is_empty() || !all_digits(digits) { fail Say { text: bad } }
+    // A number too large to hold is over every limit either way.
+    let count = std.num.parse_u64(digits) ?? std.u64.MAX
+    if count > std.u64.MAX / unit { std.u64.MAX } else { count * unit }
+}
+
+fn read_kind(value: Text) -> str fails { Say } {
+    for k in KINDS {
+        if std.bytes.eq(k.name, value.bytes) { return k.name.clone() }
+    }
+    let names = std.text.join([k.name.clone() for k in KINDS], ", ")
+    fail Say { text: "invalid choice: ${quoted(value)} (choose from $names)" }
+}
+
+fn Args.set(mut a: Args, field: str, value: Text) fails { Say } {
+    match field {
+        "--cpu" => a.cpu = whole(value)?,
+        "--mem" => a.mem = .Some(read_memory(value)?),
+        "--kind" => a.kind = .Some(read_kind(value)?),
+        "--why" => a.why = value.clone(),
+        "--mount" => a.mount = .Some(value.clone()),
+        "--disk" => a.disk = .Some(read_memory(value)?),
+        "--hours" => a.hours = read_hours(value)?,
+        "id" => a.id = whole(value)?,
+        "name" => a.name = value.shown(),
+        "port" => a.port = whole(value)?,
+        _ => a.service = value.clone(),
+    }
+}
+
+/// The one option that was meant, or nothing if there is no such option.
+fn only(word: Text, found: Vec<str>) -> Option<str> fails { Say } {
+    if found.len() > 1 {
+        fail Say { text: "ambiguous option: ${word.shown()} could match ${std.text.join(found, ", ")}" }
+    }
+    found.get_cloned(0)
+}
+
+fn asked_for_help(page: str, value: Option<Text>) fails { Say, HelpWanted } {
+    if value is .Some(v) {
+        fail Say { text: "argument -h/--help: ignored explicit argument ${quoted(v)}" }
+    }
+    fail HelpWanted { page: page.clone() }
+}
+
+pub fn parse_args(words: Vec<Text>) -> Args fails { HelpWanted, Misuse } {
+    let unknown: Vec<str> = []
+    let at: u64 = 0
+    let command = try { choose(words, mut at, mut unknown)? } catch {
+        Say { text } => fail Misuse { command: "boxjobs", problem: text },
+        _ => ?
+    }
+    let out = try { parse_command(command, words.slice(at, words.len()), mut unknown)? } catch {
+        Say { text } => fail Misuse { command: command.name.clone(), problem: text },
+        _ => ?
+    }
+    if !unknown.is_empty() {
+        let list = std.text.join(unknown, " ")
+        fail Misuse { command: "boxjobs", problem: "unrecognized arguments: $list" }
+    }
+    out
+}
+
+/// Reads up to and including the command's name.
+fn choose(words: Vec<Text>, mut at: u64, mut unknown: Vec<str>) -> Command fails { Say, HelpWanted } {
+    let literal = false
+    while at < words.len() {
+        let word = words[at].clone()
+        at += 1
+        if !literal && word == Text.of("--") {
+            literal = true
+            continue
+        }
+        if !literal && classify(word, []) is .Option { found, value } {
+            if only(word, found)? is .Some(_) { asked_for_help("boxjobs", value)? }
+            unknown.push(word.shown())
+            continue
+        }
+        let all = commands()
+        for c in all {
+            if Text.of(c.name) == word { return c.clone() }
+        }
+        let names = std.text.join([c.name.clone() for c in all], ", ")
+        fail Say { text: "argument action: invalid choice: ${quoted(word)} (choose from $names)" }
+    }
+    fail Say { text: "the following arguments are required: action" }
+}
+
+/// Reads the words after a command's name.
+fn parse_command(command: Command, words: Vec<Text>, mut unknown: Vec<str>) -> Args fails { Say, HelpWanted } {
+    let me = command.name.clone()
+    let out = Args { action: me.clone() }
+    if me == "run" || me == "up" { out.cpu = 4 }
+    if me == "run" { out.mem = .None }
+    if me == "up" { out.mem = .Some(4 * G) }
+
+    let at: u64 = 0
+    // How many of the command's arguments have been read, and whether the last word was one.
+    let given: u64 = 0
+    let filled = false
+    // Whether `--` has been seen, so nothing after it is an option.
+    let literal = false
+    while at < words.len() {
+        let word = words[at].clone()
+        let dashes = word == Text.of("--")
+        let kind: Word = if literal || dashes { .Argument } else { classify(word, command.options) }
+        if kind is .Option { found, value } {
+            at += 1
+            filled = false
+            match only(word, found)? {
+                .None => unknown.push(word.shown()),
+                .Some(option) if option == "-h" || option == "--help" => asked_for_help(me, value)?,
+                .Some(option) => read_option(command, option, value, words, mut at, mut out)?,
+            }
+            continue
+        }
+        if me == "run" || me == "submit" {
+            out.argv = words.slice(if dashes { at + 1 } else { at }, words.len())
+            return out
+        }
+        at += 1
+        if !literal && dashes {
+            literal = true
+            // It belongs to the argument beside it, if there is one.
+            let next = command.arguments.get_view(given)
+            let taken = next is .Some(field) && (field == "service" || at < words.len())
+            if !filled && !taken { unknown.push("--") }
+            continue
+        }
+        filled = given < command.arguments.len()
+        if filled {
+            let field = command.arguments[given].clone()
+            given += 1
+            set_named(mut out, field, word)?
+        } else {
+            unknown.push(word.shown())
+        }
+    }
+    let left = [a.clone() for a in command.arguments[given..] if a != "argv" && a != "service"]
+    if !left.is_empty() {
+        let names = std.text.join(left, ", ")
+        fail Say { text: "the following arguments are required: $names" }
+    }
+    out
+}
+
+fn set_named(mut out: Args, field: str, value: Text) fails { Say } {
+    try { out.set(field, value)? } catch {
+        Say { text } => fail Say { text: "argument $field: $text" },
+    }
+}
+
+fn read_option(
+    command: Command, option: str, value: Option<Text>, words: Vec<Text>, mut at: u64, mut out: Args,
+) fails { Say } {
+    if option == "--keep" || option == "--force" {
+        if value is .Some(v) {
+            fail Say { text: "argument $option: ignored explicit argument ${quoted(v)}" }
+        }
+        if option == "--keep" { out.keep = true } else { out.force = true }
+        return
+    }
+    if value is .Some(v) { return set_named(mut out, option, v)? }
+    if at < words.len() {
+        let next = words[at].clone()
+        if next != Text.of("--") && classify(next, command.options) is .Argument {
+            at += 1
+            return set_named(mut out, option, next)?
+        }
+    }
+    fail Say { text: "argument $option: expected one argument" }
+}
+
+/// The last part of a path, as Python's `Path.name` gives it.
+pub fn base_name(path: Text) -> Text {
+    let end = path.bytes.len()
+    loop {
+        let from = end
+        while from > 0 && path.bytes[from - 1] != '/' { from -= 1 }
+        let part = path.bytes[from..end]
+        if !part.is_empty() && !std.bytes.eq(part, ".") { return Text.from(part) }
+        if from == 0 { return Text.of("") }
+        end = from - 1
+    }
+}

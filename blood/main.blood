@@ -1,0 +1,88 @@
+/// Shares this server between agents: queued jobs, small Linux machines and port numbers.
+namespace boxjobs
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Posix } {
+        provide { Gauges.Live, Units.Live } { run_program() }
+    }
+}
+
+fn run_program() -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Signals, Posix, Gauges,
+    Units,
+} {
+    Posix.umask(0o77)
+    // A reader that goes away is then an error to handle, and `run` can cancel its job.
+    std.sys.Process.ignore_sigpipe()
+    let words: Vec<Text> = []
+    while std.sys.Env.arg_bytes(words.len()) is .Some(word) { words.push(Text.from(word)) }
+    try {
+        std.sys.Fs.make_dir_all(ROOT)?
+        command(words)?
+    } catch {
+        HelpWanted { page } => explain(help(page), 0, .Out),
+        Misuse { command, problem } => explain(complaint(command, problem), 2, .Err),
+        Unfit { text } => explain(complaint("boxjobs", text), 2, .Err),
+        Say { text } => explain(text, 1, .Err),
+        std.sys.IoError { kind, path } => explain("$path: ${kind.message()}", 1, .Err),
+    }
+}
+
+@derive(Copy)
+enum Stream { Out, Err }
+
+/// Print the last words of a command and give its exit code.
+fn explain(text: str, code: u8, to: Stream) -> u8 needs { std.sys.Stdio } {
+    match to {
+        .Err => std.sys.Stdio.eprintln(text),
+        .Out => {
+            // The help ends in its own newline.
+            try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => { return 1 } }
+        }
+    }
+    code
+}
+
+/// Carry out a command line and give its exit code.
+fn command(words: Vec<Text>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Signals, Posix, Gauges,
+    Units,
+} fails { HelpWanted, Misuse, Unfit, Say, std.sys.IoError } {
+    // systemd units call these. They are not in the help.
+    let first = if words.is_empty() { "" } else { words[0].shown() }
+    let second = if words.len() < 2 { "" } else { words[1].shown() }
+    match first {
+        "_dispatch" => { dispatch()?; return 0 },
+        "_sweep" => { sweep()?; return 0 },
+        "_stop" => { stop_machine(second)?; return 0 },
+        "_machine" => {
+            run_machine(std.num.parse_u64(second) ?? { fail Say { text: "$second is not a job" } })?
+            return 0
+        },
+        _ => {},
+    }
+    let a = parse_args(words)?
+    match a.action {
+        "up" => return up(a)?,
+        "run" => return run(a)?,
+        "wait" => return wait(a)?,
+        "submit" => submit(a)?,
+        "logs" => logs(a)?,
+        "cancel" => cancel_job(a)?,
+        "down" => down(a)?,
+        "rm" => rm(a)?,
+        "renew" => renew(a)?,
+        "expose" => expose(a)?,
+        "port" => port(a)?,
+        "ports" => show_ports()?,
+        "disk" => disk()?,
+        "list" => list()?,
+        _ => status()?,
+    }
+    0
+}
+
+/// Print a line. A closed pipe is a failure, so nobody waits for output that can't arrive.
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}

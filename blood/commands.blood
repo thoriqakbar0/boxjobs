@@ -1,0 +1,458 @@
+/// What each command does, apart from `run`.
+namespace boxjobs
+
+/// A command line that reads well but can't be carried out. It shows the usage and exits with 2.
+pub struct Unfit { text: str }
+
+/// The limit `run` gives a command it hasn't seen finish.
+const UNKNOWN: u64 = 6 * G
+
+/// A disk this full gets a warning.
+const NEARLY_FULL: f64 = 0.8
+
+fn environment(name: str) -> Option<Text> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes(name) is .Some(value) { .Some(Text.from(value)) } else { .None }
+}
+
+/// The T3 thread that runs this command, or empty text.
+fn caller() -> Text needs { std.sys.Env } { environment("T3CODE_THREAD_ID") ?? Text.of("") }
+
+/// Refuse to touch what another thread holds.
+fn guard(owner: Text, force: bool) needs { std.sys.Env } fails { Say } {
+    let me = caller()
+    if owner.is_empty() || me.is_empty() || owner == me || force { return }
+    fail Say { text: "This belongs to T3 thread ${owner.shown()}. Ask it first, or use --force." }
+}
+
+fn thread(owner: Text) -> str { if owner.is_empty() { "no thread" } else { "thread ${owner.shown()}" } }
+
+/// The job a command line names. No job has a number below one.
+fn wanted(a: Args) -> Job needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    if a.id < 0 { fail Say { text: "Unknown job ${a.id}" } }
+    read(a.id.to_u64())?
+}
+
+/// Queue a job or a machine's reservation. `draft` holds the fields only one of them has.
+fn add(a: Args, rows: Vec<Job>, move draft: Job) -> Job needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, Gauges, Posix,
+} fails { Say, Unfit, std.sys.IoError } {
+    let pool = Gauges.pool()
+    let j = draft
+    if a.cpu < 1 || a.cpu > pool.cores.to_i64() || j.mem == 0 || j.mem > pool.ram {
+        fail Unfit { text: "ask for up to ${pool.cores} CPU and ${digits(pool.ram.to_f64() / G.to_f64(), 6)}G" }
+    }
+    j.path = .Some(environment("PATH") ?? { fail Say { text: "PATH is not set" } })
+    j.cwd = here()?
+    j.cpu = a.cpu.to_u64()
+    j.owner = caller()
+    j.why = a.why.clone()
+    j.added = now()
+    prune(rows)?
+    j.id = if rows.is_empty() { 1 } else { rows[rows.len() - 1].id + 1 }
+    touch(log_path(j.id))?
+    if j.machine is .Some(_) { j.argv = .Some([Text.of(SELF), Text.of("_machine"), Text.of("${j.id}")]) }
+    j.save()?
+    touch(flag())?
+    j
+}
+
+/// A queued job with only its name and memory filled in.
+fn draft(name: Text, mem: u64) -> Job {
+    let nothing = Text.of("")
+    Job { id: 0, state: .Queued, name: name.clone(), cwd: nothing.clone(), cpu: 0, mem, owner: nothing.clone(), why: nothing, added: 0.0 }
+}
+
+/// The memory limit for a command that should need this much.
+fn roomy(expect: Option<u64>) -> u64 {
+    if expect is .Some(e) { std.num.max(2 * e, e + 2 * G) } else { UNKNOWN }
+}
+
+/// Queue the command that was given. The caller holds the queue.
+fn enqueue(a: Args) -> Job needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Gauges, Posix } fails { Say, Unfit, std.sys.IoError } {
+    let rows = jobs()?
+    if a.argv.is_empty() || a.argv[0].is_empty() { fail Unfit { text: "give a command after --" } }
+    let key = same_work(a.argv)?
+    let expect = learned(rows, key)
+    let mem = a.mem ?? std.num.min(roomy(expect), Gauges.pool().ram)
+    let j = draft(base_name(a.argv[0]), mem)
+    j.argv = .Some(a.argv.clone())
+    j.key = .Some(key)
+    if expect is .Some(e) { j.expect = .Some(std.num.min(e, mem)) }
+    j.kind = a.kind.clone()
+    add(a, rows, move j)?
+}
+
+/// Queue the command that was given, and return its number.
+pub fn enqueue_now(a: Args) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Gauges, Posix } fails { Say, Unfit, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    enqueue(a)?.id
+}
+
+fn submit(a: Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, Gauges, Posix } fails { Say, Unfit, std.sys.IoError } {
+    say("${enqueue_now(a)?}")?
+}
+
+pub fn Job.cancel(mut j: Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if j.state is .Queued { return j.finish(.Cancelled, 130)? }
+    if j.state.held() {
+        j.state = .Cancelling
+        j.save()?
+    }
+}
+
+fn cancel_job(a: Args) needs { std.sys.Fs, std.sys.Env } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let j = wanted(a)?
+    guard(j.owner, a.force)?
+    j.cancel()?
+}
+
+fn logs(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Say, std.sys.IoError } {
+    let log = std.sys.Fs.open(log_path(wanted(a)?.id), .Read)?
+    defer std.sys.Fs.close_quiet(move log)
+    loop {
+        let part = std.bytes.Bytes.new()
+        if std.sys.Fs.read_some(log, mut part)? == 0 { return }
+        std.sys.Stdio.write_out(part)?
+    }
+}
+
+fn wait(a: Args) -> u8 needs { std.sys.Fs, std.sys.Clock } fails { Say, std.sys.IoError } {
+    loop {
+        if wanted(a)?.code is .Some(code) { return exit_byte(code) }
+        pause()
+    }
+}
+
+/// An exit code as the shell would see it.
+pub fn exit_byte(code: i64) -> u8 { (code & 0xFF).to_u8() }
+
+fn is_machine_name(name: str) -> bool {
+    let n = name.len()
+    if n < 2 || n > 42 || name == "base" { return false }
+    for i in 0..n {
+        let b = name.byte(i)
+        let letter = b >= 'a' && b <= 'z'
+        let inner = i > 0 && (is_digit(b) || (b == '-' && i + 1 < n))
+        if !letter && !inner { return false }
+    }
+    true
+}
+
+/// The machine's reservation, made if it has none. Nothing while an old one is being stopped.
+fn reserve(a: Args) -> Option<Job> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, Gauges, Posix,
+} fails { Say, Unfit, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let rows = jobs()?
+    if lease(rows, a.name) is .Some(j) {
+        guard(j.owner, a.force)?
+        return if j.stopping() { .None } else { .Some(j) }
+    }
+    if find_machine(a.name)? is .Some(old) { guard(old.owner(), a.force)? }
+    let j = draft(Text.of(a.name), a.mem ?? 0)
+    j.machine = .Some(a.name.clone())
+    j.until = .Some(now() + a.hours * 3600.0)
+    j.hours = .Some(a.hours)
+    j.mount = .Some(shared_folder(a.mount)?)
+    j.keep = .Some(a.keep)
+    j.disk = a.disk
+    .Some(add(a, rows, move j)?)
+}
+
+/// The real path of the folder to share with a machine, or empty text for none.
+fn shared_folder(mount: Option<Text>) -> Text needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let .Some(folder) = mount else { return Text.of("") }
+    if folder.is_empty() { return Text.of("") }
+    let path = std.text.from_utf8_slice(folder.bytes) ?? { fail Say { text: "${folder.shown()} is not UTF-8" } }
+    Text.of(std.sys.Fs.resolve(path)?)
+}
+
+fn up(a: Args) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, Gauges, Posix,
+} fails { Say, Unfit, std.sys.IoError } {
+    if !is_machine_name(a.name) { fail Unfit { text: "use a machine name such as shop-api" } }
+    let j = ready(reserved(a)?)?
+    if j.code is .Some(code) {
+        std.sys.Stdio.eprintln(std.text.from_utf8_lossy(std.sys.Fs.read(log_path(j.id))?))
+        return if code == 0 { 1 } else { exit_byte(code) }
+    }
+    let running = if find_machine(a.name)? is .Some(m) { m.status == "Running" } else { false }
+    if j.stopping() || !running {
+        fail Say { text: "${a.name} is being stopped. Run `boxjobs up ${a.name}` again" }
+    }
+    // The machine may have been running already, so its options were not applied at start.
+    configure(a.name, a.keep, a.disk)?
+    say("${a.name} is ready at ${j.ip ?? ""} until ${clock(j.until ?? 0.0)}")?
+    say("Run commands with: incus exec ${a.name} -- COMMAND")?
+    say("When it stops: ${get_machine(a.name)?.fate()?}")?
+    0
+}
+
+/// The number of the machine's reservation, once an old one is out of the way.
+fn reserved(a: Args) -> u64 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, Gauges, Posix,
+} fails { Say, Unfit, std.sys.IoError } {
+    let told = false
+    loop {
+        if reserve(a)? is .Some(j) { return j.id }
+        if !told { say("Waiting for ${a.name} to stop before starting it again.")? }
+        told = true
+        pause()
+    }
+}
+
+/// The reservation once its machine has an address, or once it has ended without one.
+fn ready(id: u64) -> Job needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Say, std.sys.IoError } {
+    let told = false
+    loop {
+        let j = read(id)?
+        if j.ip is .Some(_) || j.code is .Some(_) { return j }
+        if j.state is .Queued && !told && now() - j.added > 2.0 {
+            say("Waiting for room. Run `boxjobs status` to see who holds what.")?
+            told = true
+        }
+        pause()
+    }
+}
+
+/// Stop a machine, and wait until its reservation has ended.
+fn release(a: Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Say, std.sys.IoError } {
+    if cancel_lease(a)? is .Some(id) {
+        while read(id)?.code is .None { pause() }
+    }
+}
+
+/// Cancel a machine's reservation, and return its number if it had one.
+fn cancel_lease(a: Args) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    if lease(jobs()?, a.name) is .Some(j) {
+        guard(j.owner, a.force)?
+        j.cancel()?
+        return .Some(j.id)
+    }
+    guard(get_machine(a.name)?.owner(), a.force)?
+    .None
+}
+
+fn down(a: Args) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio,
+} fails { Say, std.sys.IoError } {
+    release(a)?
+    if find_machine(a.name)? is .Some(m) { say("${a.name} is stopped, ${m.fate()?}")? }
+}
+
+fn rm(a: Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Say, std.sys.IoError } {
+    release(a)?
+    // Checked and deleted under one lock, or `up` could start it again in between.
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    if lease(jobs()?, a.name) is .Some(_) {
+        fail Say { text: "${a.name} was started again, so it was not deleted" }
+    }
+    if find_machine(a.name)? is .Some(_) { let _ = incus(["delete", "--force", a.name.clone()])? }
+    forget_ports(a.name)?
+}
+
+fn renew(a: Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Say, std.sys.IoError } {
+    let until = now() + a.hours * 3600.0
+    extend(a, until)?
+    say("${a.name} now runs until ${clock(until)}")?
+}
+
+fn extend(a: Args, until: f64) needs { std.sys.Fs, std.sys.Env } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let .Some(j) = lease(jobs()?, a.name) else { fail Say { text: "${a.name} is not running" } }
+    guard(j.owner, a.force)?
+    if j.stopping() {
+        fail Say { text: "${a.name} is stopping. Start it again with `boxjobs up ${a.name}`" }
+    }
+    j.hours = .Some(a.hours)
+    j.until = .Some(until)
+    j.save()?
+}
+
+fn expose(a: Args) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Stdio,
+} fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let m = get_machine(a.name)?
+    guard(m.owner(), a.force)?
+    let port = port_for(Text.of("${a.name}:${a.port}"))?
+    let device = "port${a.port}"
+    if !m.has_device(device) {
+        let listen = "listen=tcp:127.0.0.1:$port"
+        let connect = "connect=tcp:127.0.0.1:${a.port}"
+        let _ = incus(["config", "device", "add", a.name.clone(), device, "proxy", listen, connect])?
+    }
+    say("$port")?
+}
+
+/// Where a folder's path ends once its last part is taken off. The root is its own parent.
+fn parent_end(path: [u8]) -> u64 {
+    let end = path.len()
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    if end > 1 { end - 1 } else { 1 }
+}
+
+fn inside(folder: [u8], name: str) -> std.path.OsPath {
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(folder)
+    whole.push_str("/$name")
+    std.path.OsPath.from_bytes(whole)
+}
+
+/// The Git project around a folder, or the folder itself.
+fn project(folder: Text) -> Text needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = folder.bytes.len()
+    loop {
+        if std.sys.Fs.exists_os(inside(folder.bytes[..end], ".git"))? { return Text.from(folder.bytes[..end]) }
+        if end <= 1 { return folder.clone() }
+        end = parent_end(folder.bytes[..end])
+    }
+}
+
+/// The main checkout of the project a worktree belongs to, or the folder itself.
+fn repository(top: Text) -> Text needs { std.sys.Fs } fails { std.sys.IoError } {
+    let link = inside(top.bytes, ".git")
+    if !std.sys.Fs.exists_os(link)? || !(std.sys.Fs.stat_follow_os(link)?.kind is .File) { return top.clone() }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read_os(link)?).trim().clone()
+    let target = if text.starts_with("gitdir:") { text[7..].trim().clone() } else { text }
+    if !target.starts_with("/") { target = "${top.shown()}/$target" }
+    // The folder may be gone. Its name is enough then.
+    let real = std.sys.Fs.resolve(target) ?? target
+    Text.of(real[..real.find("/.git/") ?? real.len()].clone())
+}
+
+/// Replace every copy of `old`, as Python's `str.replace` does.
+fn swap(text: Text, old: Text, new: str) -> Text {
+    let bytes = text.bytes.view_of()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let next = std.bytes.find(bytes, at, bytes.len(), old.bytes)
+        out.push_bytes(bytes[at..next])
+        if next == bytes.len() { break }
+        out.push_str(new)
+        at = next + old.bytes.len()
+    }
+    Text { bytes: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// A key shared by runs of one command in any worktree of a project. Holds no arguments.
+fn same_work(argv: Vec<Text>) -> str needs { std.sys.Fs, Posix } fails { Say, std.sys.IoError } {
+    let folder = here()?
+    let top = project(folder)?
+    let from = if top.bytes.len() == 1 { 1 } else { top.bytes.len() + 1 }
+    let below = if folder.bytes.len() > from { Text.from(folder.bytes[from..]) } else { Text.of(".") }
+    let whole = std.bytes.Bytes.new()
+    whole.push_byte('[')
+    repository(top)?.push_json(mut whole)
+    whole.push_str(", ")
+    below.push_json(mut whole)
+    whole.push_str(", [")
+    for i in 0..argv.len() {
+        if i > 0 { whole.push_str(", ") }
+        swap(argv[i], top, ".").push_json(mut whole)
+    }
+    whole.push_str("]]")
+    std.enc.hex_str(std.crypto.sha256(whole))[..16].clone()
+}
+
+fn port(a: Args) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, Posix } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let key = std.bytes.Bytes.new()
+    key.push_bytes(project(here()?)?.bytes)
+    key.push_byte(':')
+    key.push_bytes(a.service.bytes)
+    say("${port_for(Text.from(key))?}")?
+}
+
+fn show_ports() needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let all = ports()?
+    all.sort_by { a, b => a.port.cmp(b.port) }
+    for r in all {
+        let use = if in_use(r.port) { "in use" } else { "idle" }
+        say("${r.port} $use ${r.key.shown()}")?
+    }
+}
+
+fn list() needs { std.sys.Fs, std.sys.Stdio } fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    say("ID STATE CPU MEM EXIT COMMAND")?
+    for j in jobs()? {
+        let code = if j.code is .Some(c) { "$c" } else { "-" }
+        say("${j.id} ${j.state.name()} ${j.cpu} ${gigs(j.mem)} $code ${quoted(j.name)}")?
+    }
+}
+
+fn status() needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, Gauges,
+} fails { Say, std.sys.IoError } {
+    let queue = lock()?
+    defer std.sys.Fs.close_quiet(move queue)
+    let rows = jobs()?
+    let room = remaining(rows)?
+    let pool = Gauges.pool()
+    let free = gigs1(std.num.max(0, room.mem).to_f64())
+    say("Pool ${pool.cores} CPU ${digits(pool.ram.to_f64() / G.to_f64(), 6)}G | free ${room.cores.len()} CPU $free")?
+    let queued = [j.id for j in rows if j.state is .Queued]
+    say("${held_ids(rows).len()} running, ${queued.len()} queued")?
+    if next_up(rows) is .Some(i) { say("Next: job ${rows[i].id} ${reason(rows, rows[i])?}")? }
+    for j in rows {
+        if j.code is .None { say("  ${described(j)}")? }
+    }
+    for m in settled()? {
+        if lease(rows, m.name) is .Some(_) { continue }
+        say("  machine ${m.name} | ${std.text.lower(m.status)}, no reservation | ${m.fate()?} | ${thread(m.owner())}")?
+    }
+    if systemctl(["is-active", "--quiet", "boxjobs"])?.code != 0 {
+        say("WARNING: boxjobs.service is not running, so nothing will start")?
+    }
+}
+
+/// An unfinished job as `status` shows it.
+fn described(j: Job) -> str needs { Gauges } {
+    let kind = if j.machine is .Some(_) { "machine" } else { "job" }
+    let when = if j.state is .Queued && j.hours is .Some(hours) {
+        "for ${digits(hours, 6)}h once it starts"
+    } else if j.until is .Some(until) {
+        "until ${clock(until)}"
+    } else {
+        "since ${clock(j.added)}"
+    }
+    let kept = booked(j)
+    let mem = if kept < j.mem { "${gigs(kept)}, limit ${gigs(j.mem)}" } else { gigs(j.mem) }
+    let name = "${j.id} $kind ${j.name.shown()} | ${j.state.name()}"
+    "$name | ${j.cpu} CPU $mem | $when | ${thread(j.owner)} | ${j.why.shown()}"
+}
+
+/// Gigabytes without decimals.
+fn round_gigs(bytes: u64) -> str { "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / G.to_f64(), 0)}G" }
+
+fn disk() needs { std.sys.Process, std.sys.Stdio, Posix } fails { Say, std.sys.IoError } {
+    let disks = [("main", "/"), ("temporary, held in memory", "/tmp"), ("machines", POOL_FOLDER)]
+    for (name, path) in disks {
+        let d = space(path)?
+        let full = d.used.to_f64() / (d.used + d.free).to_f64() >= NEARLY_FULL
+        let warning = if full { " | NEARLY FULL, remove what you no longer need" } else { "" }
+        say("$path ($name) | ${round_gigs(d.free)} free of ${round_gigs(d.total)}$warning")?
+    }
+    for m in settled()? {
+        let size = if m.usage() is .Some(used) { "${gigs1(used.to_f64())} beyond the base image" } else { "size unknown" }
+        let limit = m.disk_limit() ?? "none"
+        if (try std.num.parse_u64(limit)).ok() is .Some(bytes) { limit = "${digits(bytes.to_f64() / G.to_f64(), 6)}G" }
+        let state = std.text.lower(m.status)
+        say("  machine ${m.name} | $size, limit $limit | $state, ${m.fate()?} | ${thread(m.owner())}")?
+    }
+}

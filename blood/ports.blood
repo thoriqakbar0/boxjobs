@@ -1,0 +1,86 @@
+/// Port numbers reserved for project folders and for machines.
+namespace boxjobs
+
+struct Reserved { key: Text, port: u64 }
+
+/// The folder a port was given to, or nothing for a machine's port.
+fn folder(key: Text) -> Option<std.path.OsPath> {
+    if key.bytes.is_empty() || key.bytes[0] != '/' { return .None }
+    let end = key.bytes.len()
+    for i in 0..key.bytes.len() {
+        if key.bytes[i] == ':' { end = i }
+    }
+    .Some(std.path.OsPath.from_bytes(key.bytes[..end]))
+}
+
+/// Reads the saved ports. A key may hold any bytes, because a folder's name may.
+fn parse_ports(path: str, saved: [u8]) -> Vec<Reserved> fails { Say } {
+    let found: Vec<Reserved> = []
+    try {
+        let all = std.json.Cursor.new(saved)
+        while all.next_field()? is .Some(field) {
+            found.push(Reserved { key: unquote_inside(field.key_raw), port: field.value.as_u64()? })
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail Say { text: "$path: bad JSON at byte $at" },
+    }
+    found
+}
+
+/// Every reserved port. Machine keys are cleared by `rm`, and folder keys once the folder is gone.
+pub fn ports() -> Vec<Reserved> needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let path = "$ROOT/ports"
+    let kept: Vec<Reserved> = []
+    if !std.sys.Fs.exists(path)? { return kept }
+    for r in parse_ports(path, std.sys.Fs.read(path)?)? {
+        if folder(r.key) is .Some(dir) && !std.sys.Fs.exists_os(dir)? { continue }
+        kept.push(r.clone())
+    }
+    kept
+}
+
+fn save_ports(ports: Vec<Reserved>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for r in ports {
+        if out.len() > 1 { out.push_str(", ") }
+        r.key.push_json(mut out)
+        out.push_str(": ${r.port}")
+    }
+    out.push_byte('}')
+    replace("ports.tmp", "ports", std.text.from_utf8_lossy(out))?
+}
+
+/// Release every port of a machine.
+pub fn forget_ports(machine: str) needs { std.sys.Fs } fails { Say, std.sys.IoError } {
+    let kept: Vec<Reserved> = []
+    for r in ports()? {
+        if !std.bytes.starts_with(r.key.bytes, "$machine:") { kept.push(r.clone()) }
+    }
+    save_ports(kept)?
+}
+
+pub fn in_use(port: u64) -> bool needs { std.sys.Net } {
+    let everywhere = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port.to_u16())
+    try {
+        std.sys.Net.close(std.sys.Net.listen(everywhere, std.sys.ListenOptions {})?)?
+        false
+    } catch { std.sys.IoError { .. } => true }
+}
+
+/// The port reserved under this name, reserving a free one the first time.
+pub fn port_for(key: Text) -> u64 needs { std.sys.Fs, std.sys.Net } fails { Say, std.sys.IoError } {
+    let all = ports()?
+    let taken: Set<u64> = Set.new()
+    for r in all {
+        if r.key == key { return r.port }
+        taken.insert(r.port)
+    }
+    for port in 20_000..30_000 {
+        if taken.contains(port) || in_use(port) { continue }
+        all.push(Reserved { key: key.clone(), port })
+        save_ports(all)?
+        return port
+    }
+    fail Say { text: "Every port from 20000 to 29999 is taken" }
+}

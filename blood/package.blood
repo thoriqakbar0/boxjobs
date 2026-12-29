@@ -1,0 +1,7 @@
+/// The Blood version of boxjobs. See README.md in this folder.
+Package {
+    name: "boxjobs"
+    entry: "boxjobs.main"
+    test_caps: [.Fs]
+    ffi: Ffi { symbols: ["umask", "sysconf", "statvfs", "getcwd", "poll"] }
+}

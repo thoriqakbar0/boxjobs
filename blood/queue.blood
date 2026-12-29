@@ -1,0 +1,351 @@
+/// Decides which job starts next and looks after the ones that run.
+///
+/// Cores and memory are booked before a job starts. Jobs start strictly in order, except past one
+/// that can't start whatever the others do.
+namespace boxjobs
+
+pub const SLICE: str = "boxjobs.slice"
+pub const SELF: str = "/usr/local/bin/boxjobs"
+/// Memory kept free on top of what running jobs are expected to need, in case they grow.
+const FLOOR: u64 = 2 * G
+/// The first job in line goes anyway after this many seconds, so a long stall can't stop the queue.
+const HOLD: f64 = 600.0
+/// Others pass a job once it has needed more than the server can free for this many seconds.
+const PATIENCE: f64 = 60.0
+
+/// How many jobs of a kind run at once, whatever else is free.
+pub struct KindLimit { name: str, most: u64 }
+pub const KINDS: [KindLimit; 1] = [KindLimit { name: "browser", most: 3 }]
+
+/// New jobs wait while every task was stuck on one of these for this percent of the last minute.
+/// Healthy work reached 0.8 for memory and 6 for disk. Real stalls began at 3.6 and 30.
+struct Stall { name: str, shown: str, percent: f64 }
+const BUSY: [Stall; 2] = [
+    Stall { name: "memory", shown: "memory", percent: 2.0 },
+    Stall { name: "io", shown: "disk", percent: 10.0 },
+]
+
+/// What the server has to share. Cores 0 to 3 and 12G stay free for T3, SSH and the system.
+@derive(Copy)
+pub struct Pool { first: u64, cores: u64, ram: u64 }
+
+/// How busy the server is, as the kernel tells it.
+pub service Gauges default Gauges.Live {
+    fn pool() -> Pool;
+    /// The share of time, or the total, in which every task was stuck, for each resource.
+    fn pressure(field: str) -> Map<str, f64>;
+    /// Memory a job can't give back. Its cached files don't count, since they fill any limit.
+    fn using(id: u64) -> u64;
+    /// Memory jobs could use if none were running, given the ones that are.
+    fn available(running: Vec<u64>) -> i64 fails { std.sys.IoError };
+}
+
+/// What systemd knows about a job's unit.
+@derive(Copy)
+pub struct Unit {
+    /// Nothing is known under that name any more.
+    gone: bool = false
+    /// The command has ended, and this is its exit code.
+    exit: Option<i64> = .None
+    /// The whole unit has stopped, with everything the command left behind.
+    stopped: bool = false
+    /// It was killed for going over its memory limit.
+    starved: bool = false
+    peak: Option<u64> = .None
+    cpu_ns: Option<u64> = .None
+}
+
+/// The systemd units that jobs run in.
+pub service Units default Units.Live {
+    fn show(id: u64) -> Unit fails { Say, std.sys.IoError };
+    /// Starts the job, or answers why it couldn't.
+    fn start(j: Job) -> Option<str> fails { std.sys.IoError };
+    fn stop(id: u64, wait: bool) fails { std.sys.IoError };
+    fn forget(id: u64) fails { std.sys.IoError };
+}
+
+fn held_ids(rows: Vec<Job>) -> Vec<u64> { [j.id for j in rows if j.state.held()] }
+
+/// What the server is stuck on. Nothing if no job runs, since holding more would not help.
+fn overloaded(rows: Vec<Job>) -> Map<str, f64> needs { Gauges, std.sys.Clock } {
+    // A machine holds its lease for hours, so it counts only until the figures show its effect.
+    let recent = now() - 60.0
+    let working = for j in rows {
+        if j.state.held() && (j.machine is .None || (j.started ?? 0.0) > recent) { break true }
+    } else { false }
+    let stuck: Map<str, f64> = Map.new()
+    if !working { return stuck }
+    let figures = Gauges.pressure("avg60")
+    for b in BUSY {
+        if figures.lookup(b.name) is .Some(v) && v >= b.percent { stuck.insert(b.name.clone(), v) }
+    }
+    stuck
+}
+
+/// Memory to expect from a command, from its last five runs, or nothing if it is new.
+pub fn learned(rows: Vec<Job>, key: str) -> Option<u64> {
+    let runs: Vec<u64> = []
+    for r in rows {
+        if !((r.key ?? "") == key && (r.code is .Some(0) || r.code is .Some(137))) { continue }
+        if r.needed is .Some(n) { runs.push(n) }
+    }
+    if runs.is_empty() { return .None }
+    let most: u64 = 0
+    let from = if runs.len() > 5 { runs.len() - 5 } else { 0 }
+    for i in from..runs.len() { most = std.num.max(most, runs[i]) }
+    let quarters = std.f64.ceil(most.to_f64() * 1.3 / (G / 4).to_f64()).to_u64()
+    .Some(std.num.max(2, quarters) * (G / 4))
+}
+
+/// Memory the pool sets aside for a job. `mem` is the limit it is killed at.
+pub fn booked(j: Job) -> u64 needs { Gauges } {
+    if j.expect is .Some(e) && j.state.held() { return std.num.max(e, Gauges.using(j.id)) }
+    j.expect ?? j.mem
+}
+
+/// How much memory jobs could use if none were running.
+fn capacity(rows: Vec<Job>) -> i64 needs { Gauges } fails { std.sys.IoError } {
+    std.num.min(Gauges.pool().ram.to_i64(), Gauges.available(held_ids(rows))?)
+}
+
+pub struct Room { cores: Vec<u64>, mem: i64 }
+
+pub fn remaining(rows: Vec<Job>) -> Room needs { Gauges } fails { std.sys.IoError } {
+    let taken: Set<u64> = Set.new()
+    let mem = capacity(rows)?
+    for j in rows {
+        if !j.state.held() { continue }
+        mem -= booked(j).to_i64()
+        if j.cores is .Some(cores) {
+            for c in cores { taken.insert(c) }
+        }
+    }
+    let pool = Gauges.pool()
+    Room { cores: [c for c in pool.first..pool.first + pool.cores if !taken.contains(c)], mem }
+}
+
+/// The limit this job waits for, if as many of its kind run as may run at once.
+fn crowded(rows: Vec<Job>, j: Job) -> Option<u64> {
+    let .Some(kind) = j.kind else { return .None }
+    let same: u64 = 0
+    for r in rows {
+        if r.state.held() && (r.kind ?? "") == kind { same += 1 }
+    }
+    for k in KINDS {
+        if k.name == kind && same >= k.most { return .Some(k.most) }
+    }
+    .None
+}
+
+/// Whether later jobs may go first, because this one can't start whatever they do.
+fn passed(rows: Vec<Job>, j: Job) -> bool needs { std.sys.Clock } {
+    if crowded(rows, j) is .Some(_) { return true }
+    if j.oversized is .Some(since) { now() - since > PATIENCE } else { false }
+}
+
+/// Note since when a job is too large. Free memory moves, so a short dip must not count.
+fn size_up(mut j: Job, most: i64) needs { Gauges, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let fits = booked(j).to_i64() <= most
+    if fits != (j.oversized is .Some(_)) { return }
+    j.oversized = if fits { .None } else { .Some(now()) }
+    j.save()?
+}
+
+/// Where the queued job is that starts next.
+pub fn next_up(rows: Vec<Job>) -> Option<u64> needs { std.sys.Clock } {
+    let first: Option<u64> = .None
+    for i in 0..rows.len() {
+        if !(rows[i].state is .Queued) { continue }
+        if !passed(rows, rows[i]) { return .Some(i) }
+        if first is .None { first = .Some(i) }
+    }
+    first
+}
+
+/// Say in one line why a queued job hasn't started.
+pub fn reason(rows: Vec<Job>, j: Job) -> str needs { Gauges, std.sys.Clock } fails { std.sys.IoError } {
+    if crowded(rows, j) is .Some(most) {
+        return "waits until fewer than $most ${j.kind ?? ""} jobs are running"
+    }
+    let most = capacity(rows)?
+    if booked(j).to_i64() > most {
+        let free = gigs1(std.num.max(0i64, most).to_f64())
+        return "needs ${gigs(booked(j))}, but only $free would be free with nothing running"
+    }
+    let .Some(i) = next_up(rows) else { return "is about to start" }
+    let first = rows[i].clone()
+    let needs_text = shortage(rows, first)?
+    if first.id == j.id { return needs_text }
+    let what = if first.why.is_empty() { first.name.shown() } else { first.why.shown() }
+    "is behind job ${first.id} ($what), which $needs_text"
+}
+
+/// What the first job in line is waiting for.
+fn shortage(rows: Vec<Job>, first: Job) -> str needs { Gauges, std.sys.Clock } fails { std.sys.IoError } {
+    let room = remaining(rows)?
+    let short: Vec<str> = []
+    if first.cpu > room.cores.len() { short.push("${first.cpu} CPU and ${room.cores.len()} are free") }
+    if booked(first).to_i64() > room.mem {
+        short.push("${gigs(booked(first))} and ${gigs1(std.num.max(0i64, room.mem).to_f64())} is free")
+    }
+    if !short.is_empty() { return "needs ${std.text.join(short, ", and ")}" }
+    let busy = overloaded(rows)
+    let stuck: Vec<str> = []
+    for b in BUSY {
+        if busy.lookup(b.name) is .Some(v) { stuck.push("${b.shown} ${std.text.fmt_f64_fixed_ties_even(v, 0)}%") }
+    }
+    if stuck.is_empty() { return "is about to start" }
+    let minutes = (HOLD / 60.0).to_u64()
+    "is held for up to $minutes min while the server is stuck on ${std.text.join(stuck, " and ")} of the time"
+}
+
+/// Whether a job that fits should still wait because the server is overloaded.
+fn hold(rows: Vec<Job>, mut j: Job) -> bool needs { Gauges, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if overloaded(rows).len() == 0 { return false }
+    if j.held is .None {
+        j.held = .Some(now())
+        j.save()?
+    }
+    now() - (j.held ?? 0.0) < HOLD
+}
+
+fn start(mut j: Job, cores: Vec<u64>) needs { Gauges, Units, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let at = now()
+    j.state = .Starting
+    j.cores = .Some(cores.clone())
+    j.started = .Some(at)
+    j.stalled = .Some(Gauges.pressure("total"))
+    if j.machine is .None { j.needed = .Some(0) }
+    // The lease starts now, not when it was asked for.
+    if j.hours is .Some(h) { j.until = .Some(at + h * 3600.0) }
+    j.save()?
+    if Units.start(j)? is .Some(problem) {
+        j.note(problem)?
+        Units.forget(j.id)?
+        j.finish(.Failed, 126)?
+    } else {
+        j.state = .Running
+        j.save()?
+    }
+}
+
+/// Save the most a job has needed, so a restarted dispatcher still knows.
+fn watch(mut j: Job) needs { Gauges, std.sys.Fs } fails { std.sys.IoError } {
+    // Jobs started by an older version were not watched from the start.
+    let .Some(needed) = j.needed else { return }
+    let using = Gauges.using(j.id)
+    if using <= needed { return }
+    // Rounded up to 64M, so a growing job isn't saved at every look and never looks too small.
+    let step = G / 16
+    j.needed = .Some((using + step - 1) / step * step)
+    j.save()?
+}
+
+/// Record what a job used and how busy the server was, to size later jobs.
+fn measure(mut j: Job, unit: Unit) needs { Gauges, std.sys.Clock } {
+    let ended = now()
+    j.ended = .Some(ended)
+    let seconds = std.num.max(ended - (j.started ?? ended), 0.001)
+    if unit.peak is .Some(p) { j.peak = .Some(p) }
+    if unit.starved && j.needed is .Some(n) {
+        // It wanted more than it got, so the next run must get more.
+        j.needed = .Some(std.num.max(n, j.mem))
+    }
+    if unit.cpu_ns is .Some(ns) { j.cpu_seconds = .Some(ns.to_f64() / 1e9) }
+    let .Some(before) = j.stalled else { return }
+    let after = Gauges.pressure("total")
+    let busy: Map<str, f64> = Map.new()
+    for b in ["io", "memory"] {
+        if before.lookup(b) is .Some(was) && after.lookup(b) is .Some(is_now) {
+            let percent = (is_now - was) / 1e4 / seconds
+            busy.insert(b.clone(), std.f64.round_ties_even(percent * 10.0) / 10.0)
+        }
+    }
+    if before.len() > 0 { j.busy = .Some(busy) }
+    j.stalled = .None
+}
+
+fn finish_with(mut j: Job, code: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    j.finish(if code == 0 { .Done } else { .Failed }, code)?
+}
+
+fn maintain(mut j: Job) needs { Gauges, Units, std.sys.Clock, std.sys.Fs } fails { Say, std.sys.IoError } {
+    watch(mut j)?
+    let unit = Units.show(j.id)?
+    if j.state is .Cancelling {
+        if !unit.gone && !unit.stopped { return Units.stop(j.id, false)? }
+        Units.forget(j.id)?
+        return j.finish(.Cancelled, 130)?
+    }
+    if unit.gone {
+        // With a result, the dispatcher was restarted after it stopped the unit.
+        if j.result is .Some(code) { return finish_with(mut j, code)? }
+        if j.state is .Starting {
+            j.state = .Queued
+            return j.save()?
+        }
+        j.note("lost, probably because the machine restarted")?
+        return j.finish(.Failed, 125)?
+    }
+    if unit.exit is .Some(code) {
+        if j.result is .None {
+            j.result = .Some(if unit.starved { 137 } else { code })
+            if unit.starved {
+                j.note("killed for going over its ${digits(j.mem.to_f64() / G.to_f64(), 6)}G memory limit")?
+            }
+            measure(mut j, unit)
+            // Saved first, because the unit's own record goes away when it stops.
+            j.save()?
+        }
+        // Stopping also ends anything the command left in the background.
+        Units.stop(j.id, true)?
+        Units.forget(j.id)?
+        return finish_with(mut j, j.result ?? code)?
+    }
+    if j.state is .Starting {
+        j.state = .Running
+        j.save()?
+    }
+}
+
+/// One look at the queue, made while holding it.
+pub fn tick(mut done: Set<u64>) needs { Gauges, Units, std.sys.Clock, std.sys.Fs } fails { Say, std.sys.IoError } {
+    let rows = unfinished(mut done)?
+    if rows.is_empty() { remove(flag())? }
+    for i in 0..rows.len() {
+        if rows[i].state.held() { maintain(mut rows[i])? }
+    }
+    if held_ids(rows).len() == rows.len() { return }
+    // All of them, since the loop below stops at the first one that has to wait.
+    let most = capacity(rows)?
+    for i in 0..rows.len() {
+        if rows[i].state is .Queued { size_up(mut rows[i], most)? }
+    }
+    // Strictly first in, first out, so a large job is never starved by small ones.
+    for i in 0..rows.len() {
+        if !(rows[i].state is .Queued) || passed(rows, rows[i]) { continue }
+        let room = remaining(rows)?
+        let j = rows[i].clone()
+        if j.cpu > room.cores.len() || booked(j).to_i64() > room.mem || hold(rows, mut j)? { return }
+        start(mut j, room.cores.slice(0, j.cpu))?
+        rows[i] = move j
+    }
+}
+
+/// Run the queue until stopped.
+pub fn dispatch() needs { Gauges, Units, std.sys.Clock, std.sys.Fs } fails { Say, std.sys.IoError } {
+    let done: Set<u64> = Set.new()
+    while true {
+        if std.sys.Fs.exists(flag())? {
+            let queue = lock()?
+            defer std.sys.Fs.close_quiet(move queue)
+            tick(mut done)?
+        } else {
+            // Files can be deleted unseen while nothing runs.
+            done.clear()
+        }
+        pause()
+    }
+}
+
+pub fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(250)) }
